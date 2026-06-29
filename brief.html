@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Summit Strength · Daily Brief (demo)</title>
+<style>
+  :root{ --bg:#010c1b; --card:#0a1a2e; --line:#16263c; --gold:#b6ac86; --grey:#d8dbde; --muted:#8a93a0; --green:#5fd38a; --red:#f08c8c; }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--grey);font-family:'DM Sans',-apple-system,Segoe UI,Roboto,sans-serif;padding:20px;display:flex;justify-content:center}
+  .wrap{width:100%;max-width:480px}
+  .top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:14px}
+  .top h1{font-size:17px;color:var(--gold);letter-spacing:.5px;font-weight:700}
+  .top a{font-size:12px;color:var(--muted);text-decoration:none;border:1px solid var(--line);padding:5px 10px;border-radius:8px}
+  .msg{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 18px 14px}
+  .msg h2{font-size:16px;color:#fff;font-weight:700;margin-bottom:14px}
+  .sec{font-size:14px;font-weight:700;color:var(--gold);margin:16px 0 7px}
+  .sec:first-of-type{margin-top:4px}
+  ul{list-style:none}
+  li{font-size:14px;line-height:1.5;color:var(--grey);padding:6px 0 6px 16px;position:relative}
+  li::before{content:"";position:absolute;left:0;top:13px;width:5px;height:5px;border-radius:50%;background:var(--gold)}
+  .rec{background:#0d1f10;border:1px solid #1e3a22;border-radius:12px;padding:12px 14px;margin-top:6px;font-size:14px;line-height:1.5}
+  .todo{font-size:14px;color:var(--grey);padding:6px 0 6px 24px;position:relative}
+  .todo::before{content:"☐";position:absolute;left:0;color:var(--muted)}
+  .demo{display:inline-block;background:#2a2410;border:1px solid var(--gold);color:var(--gold);font-size:11px;font-weight:700;padding:3px 9px;border-radius:20px;margin-bottom:14px;letter-spacing:.5px}
+  footer{margin-top:18px;font-size:11px;color:var(--muted);text-align:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <h1>SUMMIT STRENGTH · BUSINESS OS</h1>
+    <a href="./">← Dashboard</a>
+  </div>
+  <span class="demo">DEMO · SAMPLE DATA</span>
+  <div class="msg">
+    <h2>📊 Daily Brief — Saturday 28 June</h2>
+
+    <div class="sec">✅ Do First</div>
+    <ul>
+      <li>Chase 4 failed payments (£738 at risk). The dunning sequence has already messaged them; reply if any need a personal nudge.</li>
+      <li>9 Assessments booked this week, 3 today. Confirm the 2pm and the 4:30pm, both went quiet after booking.</li>
+    </ul>
+
+    <div class="sec">💰 Money</div>
+    <ul>
+      <li>MRR £32,000, up £480 on last week. 212 active members, ARPU £151.</li>
+      <li>Churn down to 5.1% (was 7.8% two months ago). The win-back flow is holding members.</li>
+      <li>Cash £48,500. Operating profit £118k YTD. Revenue this month £34,500.</li>
+    </ul>
+
+    <div class="sec">🎯 Leads</div>
+    <ul>
+      <li>130 new opportunities this month, 95 open, £58k in the pipeline.</li>
+      <li>Reply speed 86% within 5 minutes (median 3 min). The AI setter handled 38 inbound overnight.</li>
+    </ul>
+
+    <div class="sec">👥 Clients & Calls</div>
+    <ul>
+      <li>Show-up rate 78%, close rate 41%. 14 calls booked in the last 7 days, 9 upcoming.</li>
+    </ul>
+
+    <div class="sec">📊 Content</div>
+    <ul>
+      <li>Instagram 28,400 followers (+1,100 this month), avg 18,500 views a post.</li>
+      <li>YouTube 11,800 subs, 84k views in 30 days.</li>
+      <li>Email: "Summer Transformation Challenge" to 6,200, 39% open rate, 6.1% clicks.</li>
+    </ul>
+
+    <div class="sec">⚡ Strategic Recommendation</div>
+    <div class="rec">The pipeline is strong but show-up rate (78%) is the ceiling on new revenue. A reminder sequence the day before and morning-of would likely add 2-3 closes a week. That is roughly £1,200-1,800 of new MRR a month from a one-time automation.</div>
+
+    <div class="sec">📋 Action Items</div>
+    <div class="todo">Confirm the 2pm and 4:30pm Assessments</div>
+    <div class="todo">Review the 4 failed payments, personal nudge if needed</div>
+    <div class="todo">Approve the pre-call reminder sequence (draft ready)</div>
+  </div>
+  <footer>Sample 7am brief · delivered daily to Telegram · powered by the Systemize AIOS</footer>
+</div>
+</body>
+</html>

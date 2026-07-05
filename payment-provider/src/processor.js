@@ -18,9 +18,8 @@
  * }
  */
 
-const crypto = require('crypto');
-const config = require('./config');
-const store = require('./store');
+import { getConfig } from './config.js';
+import * as store from './store.js';
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                              */
@@ -33,13 +32,13 @@ const ZERO_DECIMAL = new Set([
 ]);
 
 /** HighLevel sends decimal major units (49.99); Wallid wants minor units. */
-function toMinorUnits(amount, currency) {
+export function toMinorUnits(amount, currency) {
   const code = String(currency || 'USD').toUpperCase();
   return Math.round(Number(amount) * (ZERO_DECIMAL.has(code) ? 1 : 100));
 }
 
 /** Wallid status -> our canonical charge status. */
-function mapWallidStatus(status) {
+export function mapWallidStatus(status) {
   switch (status) {
     case 'SUCCESS':
       return 'succeeded';
@@ -62,7 +61,7 @@ async function wallidRequest(ctx, method, path, body) {
   const res = await fetch(`${ctx.apiBase}${path}`, {
     method,
     headers: {
-      Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
+      Authorization: `Basic ${btoa(`${keyId}:${keySecret}`)}`,
       ...(body ? { 'Content-Type': 'application/json' } : {}),
       Accept: 'application/json',
     },
@@ -79,8 +78,9 @@ async function wallidRequest(ctx, method, path, body) {
 }
 
 /** Build the ctx for a location. Used by routes before every adapter call. */
-function buildContext(locationId, modeOverride) {
-  const saved = store.getProcessorCredentials(locationId) || {};
+export async function buildContext(env, locationId, modeOverride) {
+  const config = getConfig(env);
+  const saved = (await store.getProcessorCredentials(env.DB, locationId)) || {};
   const mode = modeOverride || saved.mode || config.processor.defaultMode;
   const modeCreds = saved[mode] || {};
   return {
@@ -106,13 +106,12 @@ function buildContext(locationId, modeOverride) {
  * random UUID: 404 ("payment not found") proves the credentials work,
  * 401 means they don't.
  */
-async function authenticate(ctx) {
+export async function authenticate(ctx) {
   const res = await wallidRequest(ctx, 'GET', `/status?apiPaymentId=${crypto.randomUUID()}`);
   if (res.status === 0) return { ok: false, error: res.text };
   if (res.status === 401) return { ok: false, error: 'Wallid rejected the API key ID / secret (401)' };
-  // 404 = auth passed, payment (unsurprisingly) not found. Anything else
-  // non-5xx also means we got past auth.
   if (res.status >= 500) return { ok: false, error: `Wallid API error ${res.status}: ${res.text}` };
+  // 404 = auth passed, payment (unsurprisingly) not found.
   return { ok: true };
 }
 
@@ -140,13 +139,13 @@ async function authenticate(ctx) {
  *   ok: boolean,
  *   chargeId?: string,       // Wallid api_payment_id
  *   status: 'pending' | 'failed',
- *   chargedAt: number,
+ *   chargedAt: number,       // unix seconds
  *   paymentLink?: string,    // hosted checkout URL to open
  *   expiresAt?: string,
  *   error?: string,
  * }
  */
-async function charge(ctx, input) {
+export async function charge(ctx, input) {
   const now = Math.floor(Date.now() / 1000);
   const body = {
     order_id: input.orderId,
@@ -192,7 +191,7 @@ async function charge(ctx, input) {
  * polling loop and by queryUrl `verify` as the webhook fallback the Wallid
  * docs recommend.
  */
-async function getPaymentStatus(ctx, apiPaymentId) {
+export async function getPaymentStatus(ctx, apiPaymentId) {
   const res = await wallidRequest(ctx, 'GET', `/status?apiPaymentId=${encodeURIComponent(apiPaymentId)}`);
   if (res.status !== 200 || !res.data) {
     return { ok: false, error: `Wallid status failed (${res.status}): ${res.text}` };
@@ -214,7 +213,7 @@ async function getPaymentStatus(ctx, apiPaymentId) {
  *
  * TODO(WallidPay): implement when Wallid ships a refund API.
  */
-async function refund(_ctx, _input) {
+export async function refund(_ctx, _input) {
   return {
     ok: false,
     unsupported: true,
@@ -234,7 +233,7 @@ async function refund(_ctx, _input) {
  *
  * TODO(WallidPay): implement when Wallid ships vaulting.
  */
-async function listPaymentMethods(_ctx, _input) {
+export async function listPaymentMethods(_ctx, _input) {
   return [];
 }
 
@@ -248,7 +247,7 @@ async function listPaymentMethods(_ctx, _input) {
  * (with vaulting you could schedule charge() calls per cycle and report
  * them via webhooks.subscriptionCharged in src/highlevel.js).
  */
-async function createSubscription(_ctx, _input) {
+export async function createSubscription(_ctx, _input) {
   return {
     ok: false,
     unsupported: true,
@@ -260,23 +259,10 @@ async function createSubscription(_ctx, _input) {
  * cancelSubscription(ctx, input) -> { ok: false, unsupported: true, error }
  * See createSubscription.
  */
-async function cancelSubscription(_ctx, _input) {
+export async function cancelSubscription(_ctx, _input) {
   return {
     ok: false,
     unsupported: true,
     error: 'Wallid Pay (API v0.2) does not support subscriptions.',
   };
 }
-
-module.exports = {
-  buildContext,
-  toMinorUnits,
-  mapWallidStatus,
-  authenticate,
-  charge,
-  getPaymentStatus,
-  refund,
-  listPaymentMethods,
-  createSubscription,
-  cancelSubscription,
-};

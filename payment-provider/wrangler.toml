@@ -1,0 +1,66 @@
+# Cloudflare Workers config.
+#
+# One-time setup:
+#   npx wrangler d1 create payment-provider          # note the database_id
+#   -> paste the id into database_id below
+#   npx wrangler d1 execute payment-provider --remote --file=./schema.sql
+#   npx wrangler secret put GHL_CLIENT_ID
+#   npx wrangler secret put GHL_CLIENT_SECRET
+#   npx wrangler secret put GHL_SSO_KEY              # optional
+#   npx wrangler deploy
+#
+# Local dev: copy .dev.vars.example to .dev.vars, then `npm run dev`
+# (local D1 is created automatically; apply schema with
+#  npx wrangler d1 execute payment-provider --local --file=./schema.sql)
+
+name = "hl-wallid-payment-provider"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Bundle the iframe HTML pages as text modules.
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "payment-provider"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+# Public base URL of the worker. Use your workers.dev URL to start
+# (https://hl-wallid-payment-provider.<account>.workers.dev) or a custom
+# domain once you attach one. No trailing slash.
+BASE_URL = "https://pay.yourdomain.com"
+
+# How the provider appears in HighLevel (Payments > Integrations)
+PROVIDER_NAME = "Wallid Pay"
+PROVIDER_DESCRIPTION = "Accept card payments via Wallid Pay hosted checkout."
+PROVIDER_IMAGE_URL = ""
+
+# Must exactly match the redirect URL configured on the marketplace app
+GHL_REDIRECT_URI = "https://pay.yourdomain.com/oauth/callback"
+# Your marketplace app ID (used in some webhook payloads). Optional.
+GHL_MARKETPLACE_APP_ID = ""
+
+# HighLevel API endpoints — defaults are correct; override only if HighLevel
+# changes them.
+GHL_API_BASE = "https://services.leadconnectorhq.com"
+GHL_API_VERSION = "2021-07-28"
+GHL_WEBHOOK_URL = "https://backend.leadconnectorhq.com/payments/custom-provider/webhook"
+
+# Wallid Payment Gateway API v0.2 — one base URL; override if Wallid gives
+# you a separate sandbox host.
+PROCESSOR_DEFAULT_MODE = "test"
+PROCESSOR_API_BASE_TEST = "https://payment-api.wallid.co/api/payment-gw/v1"
+PROCESSOR_API_BASE_LIVE = "https://payment-api.wallid.co/api/payment-gw/v1"
+
+# Secrets — set with `npx wrangler secret put <NAME>`, never in this file:
+#   GHL_CLIENT_ID           HighLevel app client id
+#   GHL_CLIENT_SECRET       HighLevel app client secret
+#   GHL_SSO_KEY             (optional) custom-page SSO shared secret
+#   WALLID_KEY_ID           (optional) env-level fallback Wallid key id
+#   WALLID_KEY_SECRET       (optional) env-level fallback Wallid key secret
+#   WALLID_WEBHOOK_SECRET   (optional) fallback Wallid webhook secret

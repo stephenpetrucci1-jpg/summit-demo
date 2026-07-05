@@ -13,33 +13,34 @@
  *   create/cancel subscription ✖ no API — reported as failed
  */
 
-const express = require('express');
-const store = require('../store');
-const processor = require('../processor');
-const highlevel = require('../highlevel');
-const { syncChargeStatus } = require('../chargeSync');
+import { Hono } from 'hono';
+import * as store from '../store.js';
+import * as processor from '../processor.js';
+import * as highlevel from '../highlevel.js';
+import { syncChargeStatus } from '../chargeSync.js';
 
-const router = express.Router();
+const query = new Hono();
 
-router.post('/query', async (req, res) => {
-  const payload = req.body || {};
+query.post('/query', async (c) => {
+  const payload = await c.req.json().catch(() => ({}));
   const { type } = payload;
+  const env = c.env;
+  const waitUntil = (p) => c.executionCtx.waitUntil(p);
 
   // Requirement: log the full verify payload (and every other op) plus how
   // it was handled. These payloads carry no card data.
   console.log(`[query] <- type=${type}`, JSON.stringify(payload));
 
-  const auth = store.resolveIntegrationKey(payload.apiKey);
+  const auth = await store.resolveIntegrationKey(env.DB, payload.apiKey);
   if (!auth) {
     console.warn(`[query] REJECTED type=${type}: unknown apiKey`);
-    return res.status(401).json({ success: false, failed: true, message: 'Unknown apiKey' });
+    return c.json({ success: false, failed: true, message: 'Unknown apiKey' }, 401);
   }
   const { locationId, mode } = auth;
-  const ctx = processor.buildContext(locationId, mode);
 
-  const respond = (body) => {
+  const respond = (body, status = 200) => {
     console.log(`[query] -> type=${type} location=${locationId} mode=${mode}`, JSON.stringify(body));
-    res.json(body);
+    return c.json(body, status);
   };
 
   try {
@@ -50,13 +51,13 @@ router.post('/query', async (req, res) => {
         // marks the order paid. Answer from recorded state; if the charge is
         // still pending (webhook not yet arrived), poll Wallid live so a
         // just-completed hosted checkout verifies correctly.
-        const charge = store.getCharge({
+        const charge = await store.getCharge(env.DB, {
           chargeId: payload.chargeId,
           transactionId: payload.transactionId,
         });
 
         if (charge) {
-          await syncChargeStatus(charge);
+          await syncChargeStatus(env, charge, waitUntil);
           const ok = charge.status === 'succeeded';
           console.log(
             `[query] verify: charge ${charge.chargeId} status=${charge.status} -> ${ok ? 'success' : 'failed'}`
@@ -69,7 +70,7 @@ router.post('/query', async (req, res) => {
         }
 
         if (payload.subscriptionId) {
-          const subscription = store.getSubscription(payload.subscriptionId);
+          const subscription = await store.getSubscription(env.DB, payload.subscriptionId);
           if (subscription) {
             const ok = ['active', 'trialing', 'scheduled'].includes(subscription.status);
             return respond(
@@ -91,17 +92,26 @@ router.post('/query', async (req, res) => {
         // Wallid v0.2 has no refund API — processor.refund() reports
         // unsupported and we tell HighLevel the truth, so nothing gets
         // marked refunded that wasn't.
+        const ctx = await processor.buildContext(env, locationId, mode);
         const result = await processor.refund(ctx, {
           chargeId: payload.chargeId,
           amount: payload.amount,
         });
         if (result.ok) {
-          const charge = store.getCharge({ chargeId: payload.chargeId, transactionId: payload.transactionId });
+          const charge = await store.getCharge(env.DB, {
+            chargeId: payload.chargeId,
+            transactionId: payload.transactionId,
+          });
           if (charge) {
-            charge.refunds = charge.refunds || [];
-            charge.refunds.push({ refundId: result.refundId, amount: result.amount, at: Date.now() });
-            highlevel.webhooks.refundProcessed(locationId, charge, result).catch((e) =>
-              console.error('[query] refund webhook failed:', e.message)
+            await store.appendChargeRefund(env.DB, charge.chargeId, {
+              refundId: result.refundId,
+              amount: result.amount,
+              at: Date.now(),
+            });
+            waitUntil(
+              highlevel.webhooks.refundProcessed(env, locationId, charge, result).catch((e) =>
+                console.error('[query] refund webhook failed:', e.message)
+              )
             );
           }
           return respond({
@@ -119,6 +129,7 @@ router.post('/query', async (req, res) => {
       case 'list_payment_methods': {
         // Wallid v0.2 has no card vaulting — adapter returns [], so
         // HighLevel never offers a saved-card flow.
+        const ctx = await processor.buildContext(env, locationId, mode);
         const methods = await processor.listPaymentMethods(ctx, {
           contactId: payload.contactId,
         });
@@ -140,11 +151,13 @@ router.post('/query', async (req, res) => {
 
       /* ---------------------------------------------------------- */
       case 'create_subscription': {
+        const ctx = await processor.buildContext(env, locationId, mode);
         const result = await processor.createSubscription(ctx, {});
         return respond({ success: false, failed: true, message: result.error });
       }
 
       case 'cancel_subscription': {
+        const ctx = await processor.buildContext(env, locationId, mode);
         const result = await processor.cancelSubscription(ctx, {});
         return respond({ success: false, failed: true, message: result.error });
       }
@@ -152,13 +165,13 @@ router.post('/query', async (req, res) => {
       /* ---------------------------------------------------------- */
       default: {
         console.warn(`[query] UNHANDLED type=${type} — full payload logged above`);
-        return res.status(400).json({ success: false, failed: true, message: `Unhandled operation type: ${type}` });
+        return c.json({ success: false, failed: true, message: `Unhandled operation type: ${type}` }, 400);
       }
     }
   } catch (err) {
     console.error(`[query] type=${type} threw:`, err);
-    return res.status(500).json({ success: false, failed: true, message: err.message });
+    return c.json({ success: false, failed: true, message: err.message }, 500);
   }
 });
 
-module.exports = router;
+export default query;

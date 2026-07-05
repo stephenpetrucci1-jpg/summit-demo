@@ -1,17 +1,19 @@
 {
   "name": "hl-custom-payment-provider",
-  "version": "1.0.0",
-  "description": "HighLevel custom payment provider backend (PROCESSOR: Wallid Pay)",
-  "main": "src/server.js",
+  "version": "2.0.0",
+  "description": "HighLevel custom payment provider on Cloudflare Workers (PROCESSOR: Wallid Pay)",
+  "private": true,
+  "type": "module",
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "node --watch src/server.js"
-  },
-  "engines": {
-    "node": ">=18"
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init:local": "wrangler d1 execute payment-provider --local --file=./schema.sql",
+    "db:init:remote": "wrangler d1 execute payment-provider --remote --file=./schema.sql"
   },
   "dependencies": {
-    "dotenv": "^16.4.5",
-    "express": "^4.19.2"
+    "hono": "^4.6.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
   }
 }

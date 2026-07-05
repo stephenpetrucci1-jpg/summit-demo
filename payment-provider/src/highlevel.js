@@ -1,23 +1,23 @@
 /**
  * HighLevel API client: OAuth token exchange/refresh, custom-provider
- * registration, and outbound payment webhooks.
+ * registration, and outbound payment webhooks. Every function takes the
+ * Workers `env` (for config vars/secrets and the D1 binding).
  *
  * Endpoint shapes follow the public docs ("How to build a custom payments
  * integration on the platform", marketplace.gohighlevel.com/docs). If a call
  * starts failing after a HighLevel API version bump, check those docs first.
  */
 
-const config = require('./config');
-const store = require('./store');
-
-const TOKEN_URL = `${config.highlevel.apiBase}/oauth/token`;
+import { getConfig } from './config.js';
+import * as store from './store.js';
 
 /* ------------------------------------------------------------------ */
 /* OAuth                                                                */
 /* ------------------------------------------------------------------ */
 
-async function tokenRequest(params) {
-  const res = await fetch(TOKEN_URL, {
+async function tokenRequest(env, params) {
+  const config = getConfig(env);
+  const res = await fetch(`${config.highlevel.apiBase}/oauth/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -34,8 +34,9 @@ async function tokenRequest(params) {
 }
 
 /** Exchange the ?code from /oauth/callback and persist the installation. */
-async function exchangeCode(code) {
-  const body = await tokenRequest({
+export async function exchangeCode(env, code) {
+  const config = getConfig(env);
+  const body = await tokenRequest(env, {
     grant_type: 'authorization_code',
     code,
     user_type: 'Location',
@@ -53,19 +54,19 @@ async function exchangeCode(code) {
   if (!installation.locationId) {
     throw new Error('Token response had no locationId — is the app configured for Location-level install?');
   }
-  store.saveInstallation(installation.locationId, installation);
+  await store.saveInstallation(env.DB, installation.locationId, installation);
   return installation;
 }
 
 /** Get a valid access token for a location, refreshing if expired. */
-async function getAccessToken(locationId) {
-  const installation = store.getInstallation(locationId);
+export async function getAccessToken(env, locationId) {
+  const installation = await store.getInstallation(env.DB, locationId);
   if (!installation) {
     throw new Error(`No installation for location ${locationId} — has the app been installed (OAuth) yet?`);
   }
   if (Date.now() < installation.expiresAt) return installation.accessToken;
 
-  const body = await tokenRequest({
+  const body = await tokenRequest(env, {
     grant_type: 'refresh_token',
     refresh_token: installation.refreshToken,
     user_type: 'Location',
@@ -76,7 +77,7 @@ async function getAccessToken(locationId) {
     refreshToken: body.refresh_token || installation.refreshToken,
     expiresAt: Date.now() + (body.expires_in - 60) * 1000,
   };
-  store.saveInstallation(locationId, updated);
+  await store.saveInstallation(env.DB, locationId, updated);
   return updated.accessToken;
 }
 
@@ -84,8 +85,9 @@ async function getAccessToken(locationId) {
 /* Custom provider registration                                         */
 /* ------------------------------------------------------------------ */
 
-async function hlRequest(locationId, method, path, body) {
-  const token = await getAccessToken(locationId);
+async function hlRequest(env, locationId, method, path, body) {
+  const config = getConfig(env);
+  const token = await getAccessToken(env, locationId);
   const url = `${config.highlevel.apiBase}${path}${path.includes('?') ? '&' : '?'}locationId=${encodeURIComponent(locationId)}`;
   const res = await fetch(url, {
     method,
@@ -109,8 +111,9 @@ async function hlRequest(locationId, method, path, body) {
  * Idempotent enough for our purposes — HighLevel keeps one provider config
  * per app+location.
  */
-async function registerProvider(locationId) {
-  return hlRequest(locationId, 'POST', '/payments/custom-provider/provider', {
+export async function registerProvider(env, locationId) {
+  const config = getConfig(env);
+  return hlRequest(env, locationId, 'POST', '/payments/custom-provider/provider', {
     name: config.provider.name,
     description: config.provider.description,
     imageUrl: config.provider.imageUrl,
@@ -124,9 +127,9 @@ async function registerProvider(locationId) {
  * HighLevel echoes apiKey on queryUrl calls and hands publishableKey to the
  * payments iframe — that's how we authenticate traffic back to us.
  */
-async function connectProviderConfig(locationId) {
-  const keys = store.getOrCreateIntegrationKeys(locationId);
-  return hlRequest(locationId, 'POST', '/payments/custom-provider/connect', {
+export async function connectProviderConfig(env, locationId) {
+  const keys = await store.getOrCreateIntegrationKeys(env.DB, locationId);
+  return hlRequest(env, locationId, 'POST', '/payments/custom-provider/connect', {
     test: { apiKey: keys.test.apiKey, publishableKey: keys.test.publishableKey },
     live: { apiKey: keys.live.apiKey, publishableKey: keys.live.publishableKey },
   });
@@ -140,8 +143,9 @@ async function connectProviderConfig(locationId) {
  * Low-level sender. `event` is one of HighLevel's custom-provider event
  * names; `payload` carries the event-specific mandatory fields.
  */
-async function sendWebhook(locationId, event, payload) {
-  const keys = store.getOrCreateIntegrationKeys(locationId);
+export async function sendWebhook(env, locationId, event, payload) {
+  const config = getConfig(env);
+  const keys = await store.getOrCreateIntegrationKeys(env.DB, locationId);
   const mode = payload.mode || 'test';
   const body = {
     event,
@@ -168,14 +172,14 @@ async function sendWebhook(locationId, event, payload) {
   return { ok: true, status: res.status };
 }
 
-const chargeSnapshotOf = (charge) => ({
+export const chargeSnapshotOf = (charge) => ({
   status: charge.status, // 'succeeded' | 'failed' | 'pending'
   amount: charge.amount,
   chargeId: charge.chargeId,
   chargedAt: charge.chargedAt,
 });
 
-const subscriptionSnapshotOf = (sub) => ({
+export const subscriptionSnapshotOf = (sub) => ({
   id: sub.processorSubscriptionId,
   status: sub.status, // 'trialing' | 'active' | 'expired' | 'canceled' | 'unpaid' | 'pending'
   ...(sub.trialEnd ? { trialEnd: sub.trialEnd } : {}),
@@ -184,33 +188,33 @@ const subscriptionSnapshotOf = (sub) => ({
 });
 
 /** Typed helpers so call sites can't get an event's mandatory fields wrong. */
-const webhooks = {
-  paymentCaptured: (locationId, charge) =>
-    sendWebhook(locationId, 'payment.captured', {
+export const webhooks = {
+  paymentCaptured: (env, locationId, charge) =>
+    sendWebhook(env, locationId, 'payment.captured', {
       mode: charge.mode,
       chargeId: charge.chargeId,
       ghlTransactionId: charge.transactionId,
       chargeSnapshot: chargeSnapshotOf(charge),
     }),
 
-  paymentFailed: (locationId, charge) =>
-    sendWebhook(locationId, 'payment.failed', {
+  paymentFailed: (env, locationId, charge) =>
+    sendWebhook(env, locationId, 'payment.failed', {
       mode: charge.mode,
       chargeId: charge.chargeId,
       ghlTransactionId: charge.transactionId,
       chargeSnapshot: chargeSnapshotOf(charge),
     }),
 
-  paymentPending: (locationId, charge) =>
-    sendWebhook(locationId, 'payment.pending', {
+  paymentPending: (env, locationId, charge) =>
+    sendWebhook(env, locationId, 'payment.pending', {
       mode: charge.mode,
       chargeId: charge.chargeId,
       ghlTransactionId: charge.transactionId,
       chargeSnapshot: chargeSnapshotOf(charge),
     }),
 
-  refundProcessed: (locationId, charge, refund) =>
-    sendWebhook(locationId, refund.status === 'succeeded' ? 'refund.success' : 'refund.failed', {
+  refundProcessed: (env, locationId, charge, refund) =>
+    sendWebhook(env, locationId, refund.status === 'succeeded' ? 'refund.success' : 'refund.failed', {
       mode: charge.mode,
       chargeId: charge.chargeId,
       ghlTransactionId: charge.transactionId,
@@ -219,8 +223,8 @@ const webhooks = {
       chargeSnapshot: chargeSnapshotOf(charge),
     }),
 
-  subscriptionActive: (locationId, sub, charge) =>
-    sendWebhook(locationId, 'subscription.active', {
+  subscriptionActive: (env, locationId, sub, charge) =>
+    sendWebhook(env, locationId, 'subscription.active', {
       mode: sub.mode,
       chargeId: charge ? charge.chargeId : sub.firstChargeId,
       ghlTransactionId: charge ? charge.transactionId : undefined,
@@ -228,8 +232,8 @@ const webhooks = {
       subscriptionSnapshot: subscriptionSnapshotOf(sub),
     }),
 
-  subscriptionTrialing: (locationId, sub, charge) =>
-    sendWebhook(locationId, 'subscription.trialing', {
+  subscriptionTrialing: (env, locationId, sub, charge) =>
+    sendWebhook(env, locationId, 'subscription.trialing', {
       mode: sub.mode,
       chargeId: charge ? charge.chargeId : sub.firstChargeId,
       ghlTransactionId: charge ? charge.transactionId : undefined,
@@ -238,8 +242,8 @@ const webhooks = {
     }),
 
   /** A recurring cycle billed (or failed) — send both snapshots. */
-  subscriptionCharged: (locationId, sub, charge) =>
-    sendWebhook(locationId, 'subscription.charged', {
+  subscriptionCharged: (env, locationId, sub, charge) =>
+    sendWebhook(env, locationId, 'subscription.charged', {
       mode: sub.mode,
       chargeId: charge.chargeId,
       ghlSubscriptionId: sub.ghlSubscriptionId,
@@ -248,21 +252,10 @@ const webhooks = {
     }),
 
   /** Status change: canceled, unpaid, expired, plan updated, etc. */
-  subscriptionUpdated: (locationId, sub) =>
-    sendWebhook(locationId, 'subscription.updated', {
+  subscriptionUpdated: (env, locationId, sub) =>
+    sendWebhook(env, locationId, 'subscription.updated', {
       mode: sub.mode,
       ghlSubscriptionId: sub.ghlSubscriptionId,
       subscriptionSnapshot: subscriptionSnapshotOf(sub),
     }),
-};
-
-module.exports = {
-  exchangeCode,
-  getAccessToken,
-  registerProvider,
-  connectProviderConfig,
-  sendWebhook,
-  webhooks,
-  chargeSnapshotOf,
-  subscriptionSnapshotOf,
 };

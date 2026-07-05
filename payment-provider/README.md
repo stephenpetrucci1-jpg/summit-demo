@@ -1,13 +1,15 @@
-# HighLevel Custom Payment Provider — Wallid Pay
+# HighLevel Custom Payment Provider — Wallid Pay (Cloudflare Workers)
 
-Node.js/Express backend that registers a custom payment provider on a
-HighLevel (GoHighLevel) account so **Wallid Pay** handles card payments
-across order forms, invoices and payment links.
+Cloudflare Worker that registers a custom payment provider on a HighLevel
+(GoHighLevel) account so **Wallid Pay** handles card payments across order
+forms, invoices and payment links. Built with Hono + D1 (Cloudflare's
+SQLite), so all state — OAuth tokens, credentials, charge records — survives
+deploys and restarts.
 
 Wallid (Payment Gateway API v0.2) is a **hosted-checkout** gateway: we create
 a payment session, the customer pays on Wallid's own page, and the result
 comes back via Wallid's webhook (with status polling as fallback). No card
-data ever touches this server — good news for PCI scope.
+data ever touches this worker — good news for PCI scope.
 
 All Wallid-facing calls live in one adapter, [`src/processor.js`](src/processor.js).
 
@@ -24,15 +26,18 @@ All Wallid-facing calls live in one adapter, [`src/processor.js`](src/processor.
 The unsupported ops still answer HighLevel truthfully (failure + clear
 message) — nothing is simulated. When Wallid ships those APIs, implement the
 matching `TODO(WallidPay)` stubs in `src/processor.js` and the wiring
-activates automatically.
+activates automatically. **Until then, only sell one-time products through
+this provider.**
 
 ## Layout
 
 ```
+wrangler.toml       Workers config: vars, D1 binding, secret list
+schema.sql          D1 schema (installations, credentials, keys, charges)
 src/
-  server.js         Express app, /payment/return page, raw-body capture
-  config.js         env-var config (nothing hardcoded)
-  store.js          in-memory store (TODO: swap for persistent storage)
+  index.js          Hono app: routes, iframe pages, /payment/return
+  config.js         env -> config (vars + `wrangler secret` values)
+  store.js          D1 store (persistent)
   highlevel.js      HL API client: OAuth tokens, provider registration,
                     outbound payment webhooks to HighLevel
   processor.js      ★ Wallid adapter (create/status implemented; refund,
@@ -58,7 +63,7 @@ HighLevel order form
        HighLevel ──> payment_initiate_props (amount, currency, transactionId…)
   └─ customer clicks "Pay with Wallid"
        iframe ──> POST /api/payments/session
-         server ──> Wallid POST /create  ──> payment_link (charge recorded 'pending')
+         worker ──> Wallid POST /create ──> payment_link (charge recorded 'pending')
        iframe opens payment_link in a new tab; customer pays on Wallid's page
   └─ result arrives two ways (first one wins):
        Wallid ──> POST /webhooks/wallid  (signature-verified)
@@ -66,25 +71,49 @@ HighLevel order form
   └─ on success: iframe ──> custom_element_success_response {chargeId}
        HighLevel ──> POST /query {type:'verify', chargeId} ──> answered from
        recorded state (+ one live status poll if still pending)
-  └─ server also notifies HighLevel via payment.captured / payment.failed
+  └─ worker also notifies HighLevel via payment.captured / payment.failed
 ```
 
-## Run locally
+## Deploy to Cloudflare
 
 ```bash
 cd payment-provider
 npm install
-cp .env.example .env      # fill in GHL_CLIENT_ID, GHL_CLIENT_SECRET, BASE_URL, ...
-npm run dev               # or: npm start
+npx wrangler login                                   # once
+
+# 1. Create the D1 database and apply the schema
+npx wrangler d1 create payment-provider              # copy database_id into wrangler.toml
+npx wrangler d1 execute payment-provider --remote --file=./schema.sql
+
+# 2. Set secrets (values from the HighLevel marketplace app)
+npx wrangler secret put GHL_CLIENT_ID
+npx wrangler secret put GHL_CLIENT_SECRET
+npx wrangler secret put GHL_SSO_KEY                  # optional (custom-page SSO)
+
+# 3. Set BASE_URL + GHL_REDIRECT_URI in wrangler.toml, then deploy
+npx wrangler deploy
 ```
 
-Plain HTTP is fine locally; deploy behind an HTTPS proxy (HighLevel requires
-HTTPS for all registered URLs). For local end-to-end testing, tunnel with
-something like `ngrok http 3000` and use the tunnel URL as `BASE_URL`.
+The first deploy prints your `*.workers.dev` URL — you can use that as
+`BASE_URL` (update wrangler.toml and redeploy), or attach a custom domain in
+the Cloudflare dashboard (Workers → your worker → Settings → Domains &
+Routes) and use that instead.
+
+## Local development
+
+```bash
+cp .dev.vars.example .dev.vars   # fill in local secrets
+npx wrangler d1 execute payment-provider --local --file=./schema.sql
+npm run dev                      # http://localhost:8787, local D1
+```
+
+To test against real HighLevel/Wallid from local, tunnel with
+`cloudflared tunnel --url http://localhost:8787` and set the tunnel URL as
+`BASE_URL` in `.dev.vars`.
 
 ## URLs to paste into the HighLevel app config
 
-With `BASE_URL=https://pay.yourdomain.com`:
+With `BASE_URL=https://pay.yourdomain.com` (or your workers.dev URL):
 
 | Setting                          | URL                                         |
 | -------------------------------- | ------------------------------------------- |
@@ -96,8 +125,8 @@ With `BASE_URL=https://pay.yourdomain.com`:
 **URL to give Wallid** (they configure webhooks per merchant — ask them to
 point webhooks at this, and agree a webhook secret):
 
-| Setting            | URL                                         |
-| ------------------ | ------------------------------------------- |
+| Setting            | URL                                          |
+| ------------------ | -------------------------------------------- |
 | Wallid webhook URL | `https://pay.yourdomain.com/webhooks/wallid` |
 
 Marketplace app checklist (app.gohighlevel.com → Developer / Marketplace):
@@ -106,13 +135,14 @@ Marketplace app checklist (app.gohighlevel.com → Developer / Marketplace):
 2. Add OAuth scopes: `payments/orders.readonly`, `payments/orders.write`,
    `payments/integration.readonly`, `payments/integration.write`,
    `payments/transactions.readonly` (plus any others your account requires).
-3. Set the Redirect URI from the table above; copy the Client ID/Secret into `.env`.
+3. Set the Redirect URI from the table above; put the Client ID/Secret into
+   secrets (`wrangler secret put ...`).
 4. Enable the **Payments Provider** module and enter queryUrl/paymentsUrl —
-   this app also (re-)registers them programmatically after install, so the
-   values in `.env`/`BASE_URL` are the source of truth.
+   this worker also (re-)registers them programmatically after install, so
+   `BASE_URL` is the source of truth.
 5. Add a **Custom Page** pointing at the URL above. If you enable SSO on the
-   app, put the shared secret in `GHL_SSO_KEY` so the page auto-detects the
-   location; otherwise paste the location ID into the form manually.
+   app, set the shared secret (`wrangler secret put GHL_SSO_KEY`) so the page
+   auto-detects the location; otherwise paste the location ID manually.
 
 ## Install / configure flow
 
@@ -131,8 +161,6 @@ Marketplace app checklist (app.gohighlevel.com → Developer / Marketplace):
 3. In HighLevel go to **Payments → Integrations**, select the provider, and
    switch test/live mode as needed. Wallid v0.2 has one API host — "test
    mode" means using whatever test keys Wallid gives you.
-4. **Products must be one-time payments** — Wallid v0.2 cannot bill
-   subscriptions (see capabilities table).
 
 ## Implementation notes
 
@@ -149,15 +177,16 @@ Marketplace app checklist (app.gohighlevel.com → Developer / Marketplace):
 - **Webhook security** (`routes/wallidWebhook.js`): HMAC-SHA256 over
   `"{timestamp}.{raw body bytes}"`, constant-time compare, ±5 min timestamp
   window (replay protection), 400 on failure (Wallid treats 4xx as permanent).
-  The raw body is captured in `server.js` *before* JSON parsing, as required.
   If no secret is configured anywhere, unsigned webhooks are accepted with a
   loud warning — set one.
 - **Status transitions** (`chargeSync.js`): all changes funnel through one
   function; `succeeded`/`failed` are final, so replayed webhooks or late
   polls can't flip an outcome, and HighLevel is notified exactly once per
-  transition (`payment.captured` / `payment.failed`).
+  transition (`payment.captured` / `payment.failed`). Outbound notifications
+  run under `waitUntil` so the Workers runtime doesn't cancel them.
 - **`verify` logging**: every queryUrl payload and the decision taken is
-  logged (`[query] ...`) per the debugging requirement.
+  logged per the debugging requirement — view live with
+  `npx wrangler tail`.
 
 ## Where the remaining Wallid work lives
 
@@ -173,16 +202,10 @@ Everything is in **`src/processor.js`**:
 | `createSubscription()` | 🔲 `TODO(WallidPay)` — no subscription API yet     |
 | `cancelSubscription()` | 🔲 `TODO(WallidPay)` — no subscription API yet     |
 
-## Known gaps / TODOs for v1
+## Notes / remaining gaps
 
-- **Storage is in-memory** (`src/store.js`): restarts lose OAuth tokens,
-  credentials, HL integration keys, and charge records (breaking `verify` for
-  in-flight payments). Swap the Maps in that one module for a database before
-  real traffic.
-- Wallid batches webhook events and retries on 5xx — the handler is
-  idempotent, but with in-memory storage a restart between payment and
-  webhook loses the charge record (the poll fallback in `verify` still
-  resolves it while the Wallid session is queryable).
 - HighLevel payload field names follow the current public docs; if HighLevel
   ships a new API version, re-check the shapes in `routes/query.js` and the
   webhook event names in `highlevel.js`.
+- The old Express/in-memory version lives in git history (pre-Workers
+  commits) if you ever need to run it on a traditional host.

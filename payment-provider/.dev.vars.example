@@ -1,0 +1,12 @@
+# Local-dev secrets for `wrangler dev`. Copy to .dev.vars (gitignored).
+# In production these are set with `npx wrangler secret put <NAME>` instead.
+GHL_CLIENT_ID=your-app-client-id
+GHL_CLIENT_SECRET=your-app-client-secret
+GHL_SSO_KEY=
+WALLID_KEY_ID=
+WALLID_KEY_SECRET=
+WALLID_WEBHOOK_SECRET=
+
+# You can also override any [vars] from wrangler.toml here for local runs,
+# e.g. point BASE_URL at your tunnel:
+# BASE_URL=https://your-tunnel.trycloudflare.com

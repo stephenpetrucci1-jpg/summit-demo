@@ -4,12 +4,20 @@
  * plus op-specific fields; we authenticate via apiKey (the key we handed
  * HighLevel in the /connect call), dispatch to the PROCESSOR adapter, and
  * answer in the shapes HighLevel expects.
+ *
+ * Wallid Pay v0.2 capability notes:
+ *   verify               ✔ answered from recorded state + live status poll
+ *   refund               ✖ no API — reported as failed with a clear message
+ *   list_payment_methods ✔ always [] (no card vaulting)
+ *   charge_payment       ✖ needs vaulted cards — reported as failed
+ *   create/cancel subscription ✖ no API — reported as failed
  */
 
 const express = require('express');
 const store = require('../store');
 const processor = require('../processor');
 const highlevel = require('../highlevel');
+const { syncChargeStatus } = require('../chargeSync');
 
 const router = express.Router();
 
@@ -18,7 +26,7 @@ router.post('/query', async (req, res) => {
   const { type } = payload;
 
   // Requirement: log the full verify payload (and every other op) plus how
-  // it was handled. Redact nothing here — these payloads carry no card data.
+  // it was handled. These payloads carry no card data.
   console.log(`[query] <- type=${type}`, JSON.stringify(payload));
 
   const auth = store.resolveIntegrationKey(payload.apiKey);
@@ -38,18 +46,17 @@ router.post('/query', async (req, res) => {
     switch (type) {
       /* ---------------------------------------------------------- */
       case 'verify': {
-        // HighLevel asks us to confirm a payment/subscription really
-        // happened before it marks the order paid. Answer from our own
-        // recorded state — never blindly return success.
+        // HighLevel asks us to confirm a payment really happened before it
+        // marks the order paid. Answer from recorded state; if the charge is
+        // still pending (webhook not yet arrived), poll Wallid live so a
+        // just-completed hosted checkout verifies correctly.
         const charge = store.getCharge({
           chargeId: payload.chargeId,
           transactionId: payload.transactionId,
         });
-        const subscription = payload.subscriptionId
-          ? store.getSubscription(payload.subscriptionId)
-          : null;
 
         if (charge) {
+          await syncChargeStatus(charge);
           const ok = charge.status === 'succeeded';
           console.log(
             `[query] verify: charge ${charge.chargeId} status=${charge.status} -> ${ok ? 'success' : 'failed'}`
@@ -61,16 +68,16 @@ router.post('/query', async (req, res) => {
           );
         }
 
-        if (subscription) {
-          const ok = ['active', 'trialing', 'scheduled'].includes(subscription.status);
-          console.log(
-            `[query] verify: subscription ${payload.subscriptionId} status=${subscription.status} -> ${ok ? 'success' : 'failed'}`
-          );
-          return respond(
-            ok
-              ? { success: true, subscriptionSnapshot: highlevel.subscriptionSnapshotOf(subscription) }
-              : { failed: true, success: false, subscriptionSnapshot: highlevel.subscriptionSnapshotOf(subscription) }
-          );
+        if (payload.subscriptionId) {
+          const subscription = store.getSubscription(payload.subscriptionId);
+          if (subscription) {
+            const ok = ['active', 'trialing', 'scheduled'].includes(subscription.status);
+            return respond(
+              ok
+                ? { success: true, subscriptionSnapshot: highlevel.subscriptionSnapshotOf(subscription) }
+                : { failed: true, success: false, subscriptionSnapshot: highlevel.subscriptionSnapshotOf(subscription) }
+            );
+          }
         }
 
         console.warn(
@@ -81,39 +88,37 @@ router.post('/query', async (req, res) => {
 
       /* ---------------------------------------------------------- */
       case 'refund': {
-        const charge = store.getCharge({
-          chargeId: payload.chargeId,
-          transactionId: payload.transactionId,
-        });
+        // Wallid v0.2 has no refund API — processor.refund() reports
+        // unsupported and we tell HighLevel the truth, so nothing gets
+        // marked refunded that wasn't.
         const result = await processor.refund(ctx, {
-          chargeId: payload.chargeId || (charge && charge.chargeId),
+          chargeId: payload.chargeId,
           amount: payload.amount,
         });
-
-        if (charge && result.ok) {
-          charge.refunds = charge.refunds || [];
-          charge.refunds.push({ refundId: result.refundId, amount: result.amount, at: Date.now() });
-          // Fire-and-forget: HighLevel already gets the sync response below.
-          highlevel.webhooks.refundProcessed(locationId, charge, result).catch((e) =>
-            console.error('[query] refund webhook failed:', e.message)
-          );
+        if (result.ok) {
+          const charge = store.getCharge({ chargeId: payload.chargeId, transactionId: payload.transactionId });
+          if (charge) {
+            charge.refunds = charge.refunds || [];
+            charge.refunds.push({ refundId: result.refundId, amount: result.amount, at: Date.now() });
+            highlevel.webhooks.refundProcessed(locationId, charge, result).catch((e) =>
+              console.error('[query] refund webhook failed:', e.message)
+            );
+          }
+          return respond({
+            success: true,
+            message: 'Refund successful',
+            id: result.refundId,
+            amount: result.amount,
+            currency: payload.currency,
+          });
         }
-
-        return respond(
-          result.ok
-            ? {
-                success: true,
-                message: 'Refund successful',
-                id: result.refundId,
-                amount: result.amount,
-                currency: payload.currency || (charge && charge.currency),
-              }
-            : { success: false, failed: true, message: result.error || 'Refund failed' }
-        );
+        return respond({ success: false, failed: true, message: result.error || 'Refund failed' });
       }
 
       /* ---------------------------------------------------------- */
       case 'list_payment_methods': {
+        // Wallid v0.2 has no card vaulting — adapter returns [], so
+        // HighLevel never offers a saved-card flow.
         const methods = await processor.listPaymentMethods(ctx, {
           contactId: payload.contactId,
         });
@@ -123,115 +128,25 @@ router.post('/query', async (req, res) => {
       /* ---------------------------------------------------------- */
       case 'charge_payment': // off-session charge of a saved payment method
       case 'charge': {
-        const result = await processor.charge(ctx, {
-          amount: payload.amount,
-          currency: payload.currency,
-          paymentMethodId: payload.paymentMethodId,
-          contactId: payload.contactId,
-          description: payload.chargeDescription,
-          transactionId: payload.transactionId,
-        });
-
-        const charge = store.recordCharge({
-          chargeId: result.chargeId || `failed_${payload.transactionId}`,
-          transactionId: payload.transactionId,
-          locationId,
-          mode,
-          amount: payload.amount,
-          currency: payload.currency,
-          status: result.status,
-          chargedAt: result.chargedAt,
-          refunds: [],
-        });
-
-        const hook =
-          result.status === 'succeeded'
-            ? highlevel.webhooks.paymentCaptured
-            : result.status === 'pending'
-              ? highlevel.webhooks.paymentPending
-              : highlevel.webhooks.paymentFailed;
-        hook(locationId, charge).catch((e) =>
-          console.error('[query] charge webhook failed:', e.message)
-        );
-
+        // Unreachable in practice (no payment methods are ever listed), but
+        // answer truthfully if HighLevel calls it anyway.
         return respond({
-          success: result.ok,
-          ...(result.ok ? {} : { failed: true, message: result.error || 'Charge failed' }),
-          chargeId: charge.chargeId,
-          chargeSnapshot: {
-            id: charge.chargeId,
-            ...highlevel.chargeSnapshotOf(charge),
-          },
+          success: false,
+          failed: true,
+          message:
+            'Wallid Pay (API v0.2) has no saved-card charging. The customer must pay through the hosted checkout.',
         });
       }
 
       /* ---------------------------------------------------------- */
       case 'create_subscription': {
-        const result = await processor.createSubscription(ctx, {
-          contactId: payload.contactId,
-          paymentMethodId: payload.paymentMethodId,
-          amount: payload.amount,
-          recurringAmount: payload.recurringAmount ? Number(payload.recurringAmount) : undefined,
-          currency: payload.currency,
-          startDate: payload.startDate,
-          ghlSubscriptionId: payload.subscriptionId,
-          productDetails: payload.productDetails,
-        });
-
-        if (!result.ok) {
-          return respond({ success: false, failed: true, message: result.error || 'Subscription creation failed' });
-        }
-
-        const sub = store.recordSubscription({
-          ghlSubscriptionId: payload.subscriptionId,
-          processorSubscriptionId: result.subscriptionId,
-          locationId,
-          mode,
-          status: result.status,
-          createdAt: result.createdAt,
-          trialEnd: result.trialEnd,
-          nextCharge: result.nextCharge,
-          firstChargeId: result.firstChargeId,
-          amount: payload.amount,
-          currency: payload.currency,
-        });
-
-        const snapshot = highlevel.subscriptionSnapshotOf(sub);
-        (sub.status === 'trialing'
-          ? highlevel.webhooks.subscriptionTrialing
-          : highlevel.webhooks.subscriptionActive)(locationId, sub).catch((e) =>
-          console.error('[query] subscription webhook failed:', e.message)
-        );
-
-        // Snapshot returned both top-level and nested — the docs show the
-        // nested form, older examples the flat one; sending both is safe.
-        return respond({
-          success: true,
-          subscriptionId: result.subscriptionId,
-          subscriptionSnapshot: snapshot,
-          subscription: { subscriptionSnapshot: snapshot },
-        });
+        const result = await processor.createSubscription(ctx, {});
+        return respond({ success: false, failed: true, message: result.error });
       }
 
-      /* ---------------------------------------------------------- */
       case 'cancel_subscription': {
-        const sub = store.getSubscription(payload.subscriptionId);
-        const result = await processor.cancelSubscription(ctx, {
-          subscriptionId: sub ? sub.processorSubscriptionId : payload.subscriptionId,
-        });
-
-        if (result.ok && sub) {
-          sub.status = 'canceled';
-          highlevel.webhooks.subscriptionUpdated(locationId, sub).catch((e) =>
-            console.error('[query] cancel webhook failed:', e.message)
-          );
-        }
-
-        return respond(
-          result.ok
-            ? { success: true, status: 'canceled' }
-            : { success: false, failed: true, message: result.error || 'Cancel failed' }
-        );
+        const result = await processor.cancelSubscription(ctx, {});
+        return respond({ success: false, failed: true, message: result.error });
       }
 
       /* ---------------------------------------------------------- */

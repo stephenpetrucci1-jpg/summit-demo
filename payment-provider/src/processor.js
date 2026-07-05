@@ -1,218 +1,280 @@
 /**
- * PROCESSOR adapter — the ONLY file that talks to the payment processor
- * (currently Wallid Pay). Every HighLevel-facing route calls through here,
- * so pasting in the real API integration never touches the HL wiring.
+ * PROCESSOR adapter — the ONLY file that talks to Wallid Pay.
+ * Implements the Wallid Payment Gateway API v0.2 (hosted checkout model):
  *
- * Each function receives a `ctx` object:
- *   ctx = {
- *     mode: 'test' | 'live',
- *     apiBase: string,          // processor API base URL for the mode
- *     credentials: {            // from the custom page (or env fallback)
- *       apiKey: string,
- *       merchantId: string,
- *     },
- *     locationId: string,       // HighLevel sub-account, for logging/metadata
- *   }
+ *   - POST /create  -> payment session + hosted `payment_link`
+ *   - GET  /status  -> poll payment state (NEW/PENDING/SUCCESS/FAILED/EXPIRED)
  *
- * The stubs below SIMULATE success so the whole HighLevel flow can be
- * exercised end-to-end before the real API is wired in. Simulated responses
- * are tagged `simulated: true` so nothing fake is ever mistaken for a real
- * transaction. In test mode a card number ending in 0002 simulates a decline.
+ * Wallid v0.2 has NO refund, card-vault, or subscription APIs, so those
+ * adapter functions return `unsupported` results — the HighLevel wiring
+ * reports that truthfully instead of pretending. If Wallid ships those
+ * capabilities later, implement them here and nothing else changes.
+ *
+ * ctx (built by buildContext) = {
+ *   mode: 'test' | 'live',
+ *   apiBase: string,
+ *   credentials: { keyId, keySecret, webhookSecret },
+ *   locationId: string,
+ * }
  */
 
 const crypto = require('crypto');
 const config = require('./config');
 const store = require('./store');
 
-const fakeId = (prefix) => `${prefix}_${crypto.randomBytes(10).toString('hex')}`;
+/* ------------------------------------------------------------------ */
+/* Helpers                                                              */
+/* ------------------------------------------------------------------ */
 
-/**
- * Build the ctx for a location. Used by routes before every adapter call.
- */
+// Currencies with no minor unit (1 JPY is the smallest denomination).
+const ZERO_DECIMAL = new Set([
+  'BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA',
+  'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF',
+]);
+
+/** HighLevel sends decimal major units (49.99); Wallid wants minor units. */
+function toMinorUnits(amount, currency) {
+  const code = String(currency || 'USD').toUpperCase();
+  return Math.round(Number(amount) * (ZERO_DECIMAL.has(code) ? 1 : 100));
+}
+
+/** Wallid status -> our canonical charge status. */
+function mapWallidStatus(status) {
+  switch (status) {
+    case 'SUCCESS':
+      return 'succeeded';
+    case 'FAILED':
+    case 'EXPIRED':
+      return 'failed';
+    case 'NEW':
+    case 'PENDING':
+    default:
+      return 'pending';
+  }
+}
+
+/** Basic-auth JSON request against the Wallid API. Errors are plain text. */
+async function wallidRequest(ctx, method, path, body) {
+  const { keyId, keySecret } = ctx.credentials;
+  if (!keyId || !keySecret) {
+    return { status: 0, data: null, text: 'No Wallid API credentials configured for this location' };
+  }
+  const res = await fetch(`${ctx.apiBase}${path}`, {
+    method,
+    headers: {
+      Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+      Accept: 'application/json',
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch (_) {
+    /* plain-text error body — kept in `text` */
+  }
+  return { status: res.status, data, text };
+}
+
+/** Build the ctx for a location. Used by routes before every adapter call. */
 function buildContext(locationId, modeOverride) {
   const saved = store.getProcessorCredentials(locationId) || {};
   const mode = modeOverride || saved.mode || config.processor.defaultMode;
-  const modeCreds = (saved[mode]) || {};
+  const modeCreds = saved[mode] || {};
   return {
     mode,
     apiBase: mode === 'live' ? config.processor.apiBaseLive : config.processor.apiBaseTest,
     credentials: {
-      apiKey: modeCreds.apiKey || config.processor.fallbackApiKey,
-      merchantId: modeCreds.merchantId || config.processor.fallbackMerchantId,
+      keyId: modeCreds.keyId || config.processor.fallbackKeyId,
+      keySecret: modeCreds.keySecret || config.processor.fallbackKeySecret,
+      webhookSecret: modeCreds.webhookSecret || config.processor.fallbackWebhookSecret,
     },
     locationId,
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* Adapter functions                                                    */
+/* ------------------------------------------------------------------ */
+
 /**
- * authenticate(ctx) -> { ok: boolean, merchantName?: string, error?: string }
+ * authenticate(ctx) -> { ok, error? }
  *
- * Validate the stored credentials against the processor (used when the
- * custom page saves credentials, so bad keys are rejected immediately).
- *
- * TODO(WallidPay): replace with the real auth/ping call, e.g.
- *   GET `${ctx.apiBase}/v1/merchant`  with  Authorization: Bearer ctx.credentials.apiKey
+ * Wallid has no dedicated auth-check endpoint, so probe GET /status with a
+ * random UUID: 404 ("payment not found") proves the credentials work,
+ * 401 means they don't.
  */
 async function authenticate(ctx) {
-  if (!ctx.credentials.apiKey) {
-    return { ok: false, error: 'No processor API key configured' };
-  }
-  return { ok: true, merchantName: `Simulated merchant (${ctx.mode})`, simulated: true };
+  const res = await wallidRequest(ctx, 'GET', `/status?apiPaymentId=${crypto.randomUUID()}`);
+  if (res.status === 0) return { ok: false, error: res.text };
+  if (res.status === 401) return { ok: false, error: 'Wallid rejected the API key ID / secret (401)' };
+  // 404 = auth passed, payment (unsurprisingly) not found. Anything else
+  // non-5xx also means we got past auth.
+  if (res.status >= 500) return { ok: false, error: `Wallid API error ${res.status}: ${res.text}` };
+  return { ok: true };
 }
 
 /**
  * charge(ctx, input) -> chargeResult
  *
+ * Wallid is a hosted-checkout gateway: "charging" means creating a payment
+ * session and sending the customer to `paymentLink`. The result is always
+ * `pending`; completion arrives via Wallid's webhook or getPaymentStatus().
+ *
  * input = {
- *   amount: number,            // decimal units, e.g. 49.99
- *   currency: string,          // ISO 4217, e.g. 'USD'
- *   card?: {                   // present for iframe (on-session) payments
- *     number, expMonth, expYear, cvc, name
- *   },
- *   paymentMethodId?: string,  // present for off-session charge_payment ops
+ *   amount: number,          // decimal major units from HighLevel (49.99)
+ *   currency: string,        // ISO 4217
+ *   orderId: string,         // unique per merchant — we suffix HL's id
+ *   transactionId?: string,  // HighLevel transaction id (metadata)
  *   description?: string,
+ *   customerEmail?: string,
  *   contactId?: string,
- *   transactionId?: string,    // HighLevel transaction id, pass as metadata
+ *   items?: [{ name, category, price_minor, image_url, product_url }],
+ *   successUrl: string,
+ *   failUrl: string,
  * }
  *
  * chargeResult = {
  *   ok: boolean,
- *   chargeId?: string,               // processor's charge/payment id
- *   status: 'succeeded' | 'failed' | 'pending' | 'processing',
- *   chargedAt: number,               // unix seconds
- *   paymentMethodId?: string,        // if the processor vaulted the card
+ *   chargeId?: string,       // Wallid api_payment_id
+ *   status: 'pending' | 'failed',
+ *   chargedAt: number,
+ *   paymentLink?: string,    // hosted checkout URL to open
+ *   expiresAt?: string,
  *   error?: string,
  * }
- *
- * TODO(WallidPay): replace with the real charge call, e.g.
- *   POST `${ctx.apiBase}/v1/charges`
- *   Authorization: Bearer ctx.credentials.apiKey
- *   { merchant_id: ctx.credentials.merchantId, amount, currency, card | token, metadata: { ghlTransactionId } }
- * Map Wallid Pay's response status onto 'succeeded' | 'failed' | 'pending'.
  */
 async function charge(ctx, input) {
   const now = Math.floor(Date.now() / 1000);
-  const declined = ctx.mode === 'test' && input.card && /0002$/.test(input.card.number || '');
-  if (declined) {
-    return { ok: false, status: 'failed', chargedAt: now, error: 'Card declined (simulated)', simulated: true };
+  const body = {
+    order_id: input.orderId,
+    amount: toMinorUnits(input.amount, input.currency),
+    currency: String(input.currency || 'USD').toUpperCase(),
+    success_url: input.successUrl,
+    fail_url: input.failUrl,
+    items: input.items,
+    ...(input.description ? { description: input.description } : {}),
+    ...(input.customerEmail ? { customer_email: input.customerEmail } : {}),
+    ...(input.contactId ? { customer_id: input.contactId } : {}),
+    metadata: {
+      ghlTransactionId: input.transactionId || '',
+      ghlLocationId: ctx.locationId,
+      ghlMode: ctx.mode,
+    },
+  };
+
+  const res = await wallidRequest(ctx, 'POST', '/create', body);
+  if (res.status !== 200 || !res.data || !res.data.api_payment_id) {
+    return {
+      ok: false,
+      status: 'failed',
+      chargedAt: now,
+      error: `Wallid create failed (${res.status}): ${res.text}`,
+    };
   }
   return {
     ok: true,
-    chargeId: fakeId('ch'),
-    status: 'succeeded',
+    chargeId: res.data.api_payment_id,
+    status: mapWallidStatus(res.data.status), // NEW -> pending
     chargedAt: now,
-    paymentMethodId: input.card ? fakeId('pm') : input.paymentMethodId,
-    simulated: true,
+    paymentLink: res.data.payment_link,
+    expiresAt: res.data.expires_at,
   };
 }
 
 /**
- * refund(ctx, input) -> refundResult
+ * getPaymentStatus(ctx, apiPaymentId)
+ *   -> { ok, status: 'pending'|'succeeded'|'failed', rawStatus, statusError?, error? }
  *
- * input = { chargeId: string, amount: number, currency?: string }
- * refundResult = {
- *   ok: boolean,
- *   refundId?: string,
- *   amount: number,
- *   status: 'succeeded' | 'failed' | 'pending',
- *   error?: string,
- * }
- *
- * TODO(WallidPay): replace with the real refund call, e.g.
- *   POST `${ctx.apiBase}/v1/charges/${input.chargeId}/refunds`  { amount }
+ * Poll Wallid for the current state of a payment. Used by the iframe's
+ * polling loop and by queryUrl `verify` as the webhook fallback the Wallid
+ * docs recommend.
  */
-async function refund(ctx, input) {
+async function getPaymentStatus(ctx, apiPaymentId) {
+  const res = await wallidRequest(ctx, 'GET', `/status?apiPaymentId=${encodeURIComponent(apiPaymentId)}`);
+  if (res.status !== 200 || !res.data) {
+    return { ok: false, error: `Wallid status failed (${res.status}): ${res.text}` };
+  }
   return {
     ok: true,
-    refundId: fakeId('re'),
-    amount: input.amount,
-    status: 'succeeded',
-    simulated: true,
+    status: mapWallidStatus(res.data.status),
+    rawStatus: res.data.status,
+    statusError: res.data.statusError || res.data.status_error || '',
+  };
+}
+
+/**
+ * refund(ctx, input) -> { ok: false, unsupported: true, error }
+ *
+ * Wallid Payment Gateway v0.2 exposes NO refund endpoint. Refunds must be
+ * arranged with Wallid directly; HighLevel is told the operation failed so
+ * nothing is falsely marked refunded.
+ *
+ * TODO(WallidPay): implement when Wallid ships a refund API.
+ */
+async function refund(_ctx, _input) {
+  return {
+    ok: false,
+    unsupported: true,
+    status: 'failed',
+    error:
+      'Wallid Pay (API v0.2) does not support refunds via API. ' +
+      'Process the refund with Wallid directly, then record it manually in HighLevel.',
   };
 }
 
 /**
  * listPaymentMethods(ctx, input) -> paymentMethod[]
  *
- * input = { contactId: string }
- * paymentMethod = {
- *   id: string,          // processor's vault/payment-method id
- *   type: 'card',
- *   title: string,       // e.g. 'Visa'
- *   subTitle: string,    // e.g. '•••• 4242'
- *   expiry: string,      // e.g. '12/28'
- *   customerId: string,  // processor's customer id
- *   imageUrl?: string,
- * }
+ * Wallid v0.2 has no card vaulting / customer payment-method storage, so
+ * there is never anything to list. Returning [] keeps HighLevel from
+ * offering saved-card flows.
  *
- * TODO(WallidPay): replace with the real vault lookup, e.g.
- *   GET `${ctx.apiBase}/v1/customers/${customerId}/payment-methods`
- * You will need a mapping from HighLevel contactId -> processor customerId
- * (store it when a card is first vaulted during charge()).
+ * TODO(WallidPay): implement when Wallid ships vaulting.
  */
-async function listPaymentMethods(ctx, input) {
-  return []; // no vaulted cards until the real API is wired in
+async function listPaymentMethods(_ctx, _input) {
+  return [];
 }
 
 /**
- * createSubscription(ctx, input) -> subscriptionResult
+ * createSubscription(ctx, input) -> { ok: false, unsupported: true, error }
  *
- * input = {
- *   contactId: string,
- *   paymentMethodId?: string,
- *   amount: number,             // first charge amount
- *   recurringAmount?: number,
- *   currency: string,
- *   startDate?: string,         // 'YYYY-MM-DD'
- *   ghlSubscriptionId: string,  // pass as metadata for webhook reconciliation
- *   productDetails?: object[],
- * }
+ * No recurring/subscription API in Wallid v0.2, and with no card vaulting
+ * we cannot bill later cycles ourselves. Report unsupported.
  *
- * subscriptionResult = {
- *   ok: boolean,
- *   subscriptionId?: string,    // processor's subscription id
- *   status: 'active' | 'trialing' | 'scheduled' | 'incomplete' | 'canceled' | 'unpaid',
- *   createdAt: number,          // unix seconds
- *   trialEnd?: number,
- *   nextCharge?: number,
- *   firstChargeId?: string,     // if the first cycle billed immediately
- *   error?: string,
- * }
- *
- * TODO(WallidPay): replace with the real subscription-create call. If Wallid
- * Pay has no native subscriptions, schedule recurring charge() calls yourself
- * and report cycles to HighLevel via the subscription.charged webhook
- * (src/highlevel.js -> webhooks.subscriptionCharged).
+ * TODO(WallidPay): implement when Wallid ships subscriptions or vaulting
+ * (with vaulting you could schedule charge() calls per cycle and report
+ * them via webhooks.subscriptionCharged in src/highlevel.js).
  */
-async function createSubscription(ctx, input) {
-  const now = Math.floor(Date.now() / 1000);
+async function createSubscription(_ctx, _input) {
   return {
-    ok: true,
-    subscriptionId: fakeId('sub'),
-    status: 'active',
-    createdAt: now,
-    nextCharge: now + 30 * 24 * 3600,
-    firstChargeId: fakeId('ch'),
-    simulated: true,
+    ok: false,
+    unsupported: true,
+    error: 'Wallid Pay (API v0.2) does not support subscriptions. Use one-time payments only.',
   };
 }
 
 /**
- * cancelSubscription(ctx, input) -> { ok: boolean, status: 'canceled', error?: string }
- *
- * input = { subscriptionId: string }   // the PROCESSOR's subscription id
- *
- * TODO(WallidPay): replace with the real cancel call, e.g.
- *   DELETE `${ctx.apiBase}/v1/subscriptions/${input.subscriptionId}`
+ * cancelSubscription(ctx, input) -> { ok: false, unsupported: true, error }
+ * See createSubscription.
  */
-async function cancelSubscription(ctx, input) {
-  return { ok: true, status: 'canceled', simulated: true };
+async function cancelSubscription(_ctx, _input) {
+  return {
+    ok: false,
+    unsupported: true,
+    error: 'Wallid Pay (API v0.2) does not support subscriptions.',
+  };
 }
 
 module.exports = {
   buildContext,
+  toMinorUnits,
+  mapWallidStatus,
   authenticate,
   charge,
+  getPaymentStatus,
   refund,
   listPaymentMethods,
   createSubscription,

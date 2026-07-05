@@ -8,54 +8,39 @@
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
          background: transparent; color: #1f2937; padding: 16px; }
-  .card { max-width: 420px; margin: 0 auto; }
+  .card { max-width: 420px; margin: 0 auto; text-align: center; }
   h2 { font-size: 16px; margin-bottom: 4px; }
-  .amount { font-size: 22px; font-weight: 700; margin-bottom: 16px; }
+  .amount { font-size: 26px; font-weight: 700; margin: 8px 0 4px; }
+  .desc { font-size: 13px; color: #6b7280; margin-bottom: 16px; }
   .test-badge { display: none; background: #fef3c7; color: #92400e; font-size: 12px;
                 padding: 2px 8px; border-radius: 4px; margin-bottom: 12px; }
-  label { display: block; font-size: 13px; margin: 10px 0 4px; color: #4b5563; }
-  input { width: 100%; padding: 10px 12px; font-size: 15px; border: 1px solid #d1d5db;
-          border-radius: 8px; outline: none; }
-  input:focus { border-color: #2563eb; }
-  .row { display: flex; gap: 10px; }
-  .row > div { flex: 1; }
-  button { width: 100%; margin-top: 18px; padding: 12px; font-size: 15px; font-weight: 600;
+  button { width: 100%; margin-top: 10px; padding: 13px; font-size: 15px; font-weight: 600;
            color: #fff; background: #2563eb; border: 0; border-radius: 8px; cursor: pointer; }
   button:disabled { background: #93c5fd; cursor: wait; }
-  .cancel { background: none; color: #6b7280; font-weight: 400; margin-top: 8px; padding: 6px; }
+  .cancel { background: none; color: #6b7280; font-weight: 400; margin-top: 6px; padding: 6px; }
+  .status { display: none; margin-top: 14px; font-size: 14px; color: #4b5563; }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #d1d5db;
+             border-top-color: #2563eb; border-radius: 50%; animation: spin .8s linear infinite;
+             vertical-align: -2px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
   .error { display: none; margin-top: 12px; padding: 10px 12px; background: #fef2f2;
-           color: #b91c1c; border: 1px solid #fecaca; border-radius: 8px; font-size: 13px; }
+           color: #b91c1c; border: 1px solid #fecaca; border-radius: 8px; font-size: 13px; text-align: left; }
+  .manual-link { display: none; margin-top: 10px; font-size: 13px; }
 </style>
 </head>
 <body>
 <div class="card">
-  <h2 id="title">Payment</h2>
+  <h2 id="title">Secure payment</h2>
   <div class="amount" id="amount">&nbsp;</div>
-  <span class="test-badge" id="testBadge">TEST MODE — no real charge</span>
+  <div class="desc">You'll complete payment on Wallid's secure checkout page,
+      then return here automatically.</div>
+  <span class="test-badge" id="testBadge">TEST MODE</span>
 
-  <form id="payForm" autocomplete="off">
-    <label for="name">Name on card</label>
-    <input id="name" required placeholder="Jane Doe">
+  <button id="payBtn" disabled>Loading…</button>
+  <button type="button" class="cancel" id="cancelBtn">Cancel</button>
 
-    <label for="number">Card number</label>
-    <input id="number" required inputmode="numeric" placeholder="4242 4242 4242 4242"
-           maxlength="23" pattern="[\d ]{12,23}">
-
-    <div class="row">
-      <div>
-        <label for="expiry">Expiry (MM/YY)</label>
-        <input id="expiry" required placeholder="12/28" maxlength="5" pattern="\d\d/\d\d">
-      </div>
-      <div>
-        <label for="cvc">CVC</label>
-        <input id="cvc" required inputmode="numeric" placeholder="123" maxlength="4" pattern="\d{3,4}">
-      </div>
-    </div>
-
-    <button type="submit" id="payBtn">Pay</button>
-    <button type="button" class="cancel" id="cancelBtn">Cancel</button>
-  </form>
-
+  <div class="status" id="status"><span class="spinner"></span><span id="statusText"></span></div>
+  <div class="manual-link" id="manualLink"></div>
   <div class="error" id="error"></div>
 </div>
 
@@ -63,27 +48,25 @@
 (function () {
   'use strict';
 
-  // Filled from the payment_initiate_props message HighLevel posts to us.
-  var props = null;
+  var props = null;       // payment_initiate_props from HighLevel
+  var polling = null;
+  var checkoutWindow = null;
 
   function postToParent(message) {
-    // HighLevel listens for these on the parent window that embeds us.
     window.parent.postMessage(JSON.stringify(message), '*');
   }
-
-  function showError(text) {
-    var el = document.getElementById('error');
-    el.textContent = text;
-    el.style.display = 'block';
+  function el(id) { return document.getElementById(id); }
+  function showError(text) { el('error').textContent = text; el('error').style.display = 'block'; }
+  function hideError() { el('error').style.display = 'none'; }
+  function setStatus(text) {
+    el('status').style.display = text ? 'block' : 'none';
+    el('statusText').textContent = text || '';
   }
-
   function fmtAmount(amount, currency) {
     try {
       return new Intl.NumberFormat(undefined, { style: 'currency', currency: currency || 'USD' })
         .format(amount);
-    } catch (e) {
-      return amount + ' ' + (currency || '');
-    }
+    } catch (e) { return amount + ' ' + (currency || ''); }
   }
 
   window.addEventListener('message', function (event) {
@@ -93,87 +76,118 @@
     }
     if (!data || !data.type) return;
 
-    if (data.type === 'payment_initiate_props' || data.type === 'setup_initiate_props') {
+    if (data.type === 'payment_initiate_props') {
       props = data;
-      if (data.type === 'payment_initiate_props') {
-        document.getElementById('amount').textContent = fmtAmount(data.amount, data.currency);
-        document.getElementById('payBtn').textContent = 'Pay ' + fmtAmount(data.amount, data.currency);
-        if (data.mode === 'subscription') {
-          document.getElementById('title').textContent = 'Start subscription';
-        }
-      } else {
-        document.getElementById('title').textContent = 'Save card';
-        document.getElementById('payBtn').textContent = 'Save card';
-      }
+      el('amount').textContent = fmtAmount(data.amount, data.currency);
+      el('payBtn').textContent = 'Pay ' + fmtAmount(data.amount, data.currency) + ' with Wallid';
+      el('payBtn').disabled = false;
       if ((props.publishableKey || '').indexOf('pk_test_') === 0) {
-        document.getElementById('testBadge').style.display = 'inline-block';
+        el('testBadge').style.display = 'inline-block';
       }
+    } else if (data.type === 'setup_initiate_props') {
+      // Card-on-file is not supported by Wallid v0.2 (and we advertise
+      // addCardOnFileSupported:false, so this shouldn't arrive).
+      postToParent({ type: 'custom_element_error_response',
+                     error: { description: 'Saving cards is not supported by this payment provider.' } });
     }
   });
 
-  document.getElementById('payForm').addEventListener('submit', function (e) {
-    e.preventDefault();
-    document.getElementById('error').style.display = 'none';
+  el('payBtn').addEventListener('click', function () {
+    if (!props) return;
+    hideError();
+    el('payBtn').disabled = true;
+    setStatus('Creating secure checkout…');
 
-    if (!props) {
-      showError('Payment session not initialized yet — please wait a moment and retry.');
-      return;
-    }
-
-    var expiry = document.getElementById('expiry').value.split('/');
-    var body = {
-      publishableKey: props.publishableKey,
-      transactionId: props.transactionId,
-      orderId: props.orderId,
-      subscriptionId: props.subscriptionId,
-      amount: props.amount,
-      currency: props.currency,
-      contactId: props.contact && (props.contact.id || props.contact.contactId),
-      card: {
-        name: document.getElementById('name').value.trim(),
-        number: document.getElementById('number').value.replace(/\s+/g, ''),
-        expMonth: expiry[0],
-        expYear: expiry[1],
-        cvc: document.getElementById('cvc').value
-      }
-    };
-
-    var btn = document.getElementById('payBtn');
-    btn.disabled = true;
-
-    fetch('/api/payments/charge', {
+    fetch('/api/payments/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+      body: JSON.stringify({
+        publishableKey: props.publishableKey,
+        transactionId: props.transactionId,
+        orderId: props.orderId,
+        subscriptionId: props.subscriptionId,
+        amount: props.amount,
+        currency: props.currency,
+        contact: props.contact,
+        productDetails: props.productDetails
+      })
     })
       .then(function (r) { return r.json(); })
       .then(function (result) {
-        if (result.success) {
-          // HighLevel takes this chargeId and calls our queryUrl `verify`
-          // op with it before marking the order paid.
-          postToParent({ type: 'custom_element_success_response', chargeId: result.chargeId });
-        } else {
-          showError(result.error || 'Payment failed');
-          postToParent({ type: 'custom_element_error_response',
-                         error: { description: result.error || 'Payment failed' } });
-          btn.disabled = false;
+        if (!result.success) throw new Error(result.error || 'Could not start payment');
+
+        // Open Wallid's hosted checkout in a new tab (we're inside an
+        // iframe, so we can't navigate the HighLevel page itself).
+        checkoutWindow = window.open(result.paymentLink, '_blank');
+        if (!checkoutWindow) {
+          // Popup blocked — give the customer a link to click directly.
+          var m = el('manualLink');
+          m.innerHTML = 'Popup blocked — <a href="' + result.paymentLink +
+                        '" target="_blank" rel="opener">click here to open the payment page</a>.';
+          m.style.display = 'block';
         }
+        setStatus('Waiting for you to complete payment in the Wallid tab…');
+        startPolling(result.chargeId);
       })
       .catch(function (err) {
-        showError('Network error: ' + err.message);
-        postToParent({ type: 'custom_element_error_response',
-                       error: { description: 'Network error: ' + err.message } });
-        btn.disabled = false;
+        el('payBtn').disabled = false;
+        setStatus('');
+        showError(err.message);
+        postToParent({ type: 'custom_element_error_response', error: { description: err.message } });
       });
   });
 
-  document.getElementById('cancelBtn').addEventListener('click', function () {
+  function startPolling(chargeId) {
+    var started = Date.now();
+    var MAX_MS = 16 * 60 * 1000; // Wallid sessions expire after ~15 minutes
+
+    polling = setInterval(function () {
+      if (Date.now() - started > MAX_MS) {
+        stopPolling();
+        el('payBtn').disabled = false;
+        setStatus('');
+        showError('The payment session expired. Please try again.');
+        postToParent({ type: 'custom_element_error_response',
+                       error: { description: 'Payment session expired' } });
+        return;
+      }
+
+      fetch('/api/payments/status?publishableKey=' + encodeURIComponent(props.publishableKey) +
+            '&chargeId=' + encodeURIComponent(chargeId))
+        .then(function (r) { return r.json(); })
+        .then(function (result) {
+          if (result.status === 'succeeded') {
+            stopPolling();
+            if (checkoutWindow) { try { checkoutWindow.close(); } catch (e) {} }
+            setStatus('Payment confirmed ✔');
+            // HighLevel takes this chargeId and calls our queryUrl `verify`
+            // op with it before marking the order paid.
+            postToParent({ type: 'custom_element_success_response', chargeId: result.chargeId });
+          } else if (result.status === 'failed') {
+            stopPolling();
+            el('payBtn').disabled = false;
+            setStatus('');
+            var reason = result.reason || 'Payment failed or was cancelled';
+            showError(reason + ' — you can try again.');
+            postToParent({ type: 'custom_element_error_response', error: { description: reason } });
+          }
+          // 'pending': keep polling
+        })
+        .catch(function () { /* transient network error — keep polling */ });
+    }, 2500);
+  }
+
+  function stopPolling() {
+    if (polling) { clearInterval(polling); polling = null; }
+  }
+
+  el('cancelBtn').addEventListener('click', function () {
+    stopPolling();
     postToParent({ type: 'custom_element_close_response' });
   });
 
   // Tell HighLevel the iframe is ready so it sends payment_initiate_props.
-  // Flip addCardOnFileSupported to true once Wallid Pay card vaulting is
-  // wired into processor.listPaymentMethods()/charge().
+  // addCardOnFileSupported stays false: Wallid v0.2 has no card vaulting.
   postToParent({ type: 'custom_provider_ready', loaded: true, addCardOnFileSupported: false });
 })();
 </script>

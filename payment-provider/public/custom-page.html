@@ -41,11 +41,14 @@
   </div>
 
   <form id="credForm">
-    <label for="apiKey">Wallid Pay API key</label>
-    <input type="password" id="apiKey" required placeholder="wp_sk_...">
+    <label for="keyId">Wallid API Key ID</label>
+    <input type="text" id="keyId" required placeholder="Key ID from Wallid">
 
-    <label for="merchantId">Merchant ID</label>
-    <input type="text" id="merchantId" placeholder="mer_...">
+    <label for="keySecret">Wallid API Key Secret</label>
+    <input type="password" id="keySecret" required placeholder="Key secret from Wallid">
+
+    <label for="webhookSecret">Wallid webhook secret (recommended)</label>
+    <input type="password" id="webhookSecret" placeholder="Set when you give Wallid your webhook URL">
 
     <div id="locRow">
       <label for="locationId">HighLevel Location ID (auto-detect failed — paste it manually)</label>
@@ -111,8 +114,9 @@
         setMode(c.mode || 'test');
         var m = c[mode];
         if (m) {
-          document.getElementById('apiKey').placeholder = '•••• saved (ends ' + m.apiKeyLast4 + ')';
-          document.getElementById('merchantId').value = m.merchantId || '';
+          document.getElementById('keyId').placeholder = 'saved (ends ' + m.keyIdLast4 + ')';
+          document.getElementById('keySecret').placeholder = '•••• saved';
+          if (m.hasWebhookSecret) document.getElementById('webhookSecret').placeholder = '•••• saved';
         }
       })
       .catch(function () {});
@@ -143,16 +147,17 @@
       body: JSON.stringify({
         locationId: loc,
         mode: mode,
-        apiKey: document.getElementById('apiKey').value.trim(),
-        merchantId: document.getElementById('merchantId').value.trim()
+        keyId: document.getElementById('keyId').value.trim(),
+        keySecret: document.getElementById('keySecret').value.trim(),
+        webhookSecret: document.getElementById('webhookSecret').value.trim()
       })
     })
       .then(function (r) { return r.json(); })
       .then(function (result) {
         btn.disabled = false;
         if (result.success) {
-          show('ok', 'Saved. ' + (result.merchant ? 'Verified with processor: ' + result.merchant + '. ' : '') +
-                     'Provider connected to HighLevel in ' + mode + ' mode.');
+          show('ok', 'Saved — credentials verified with Wallid and provider connected to HighLevel in ' +
+                     mode + ' mode.');
         } else {
           show('err', result.error || result.highlevel || 'Save failed.');
         }

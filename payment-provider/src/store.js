@@ -15,8 +15,8 @@ const installations = new Map();
 
 // locationId -> {
 //   mode: 'test' | 'live',
-//   test: { apiKey, merchantId },
-//   live: { apiKey, merchantId },
+//   test: { keyId, keySecret, webhookSecret },
+//   live: { keyId, keySecret, webhookSecret },
 // }
 // These are the PROCESSOR (Wallid Pay) credentials entered on the custom page.
 const processorCredentials = new Map();
@@ -30,10 +30,12 @@ const processorCredentials = new Map();
 // publishableKey to the payments iframe.
 const integrationKeys = new Map();
 
-// chargeId -> chargeRecord (see recordCharge)
+// chargeId (Wallid api_payment_id) -> chargeRecord (see recordCharge)
 const charges = new Map();
 // ghlTransactionId -> chargeId (so `verify` can look up by transactionId)
 const chargesByTransaction = new Map();
+// Wallid order_id -> chargeId (webhook events carry order_id too)
+const chargesByOrderId = new Map();
 
 // ghlSubscriptionId -> subscriptionRecord
 const subscriptions = new Map();
@@ -94,23 +96,43 @@ function resolveIntegrationKey(key) {
 }
 
 /**
- * Record a charge so `verify` (and refunds) answer from real state.
- * record: { chargeId, transactionId, subscriptionId?, locationId, mode,
- *           amount, currency, status: 'succeeded'|'failed'|'pending',
- *           chargedAt, refunds: [] }
+ * Record a charge so `verify` answers from real state.
+ * record: { chargeId, orderId?, transactionId, subscriptionId?, locationId,
+ *           mode, amount, currency,
+ *           status: 'succeeded'|'failed'|'pending', chargedAt,
+ *           paymentLink?, failureReason?, refunds: [] }
  */
 function recordCharge(record) {
   charges.set(record.chargeId, record);
   if (record.transactionId) chargesByTransaction.set(record.transactionId, record.chargeId);
+  if (record.orderId) chargesByOrderId.set(record.orderId, record.chargeId);
   return record;
 }
 
-function getCharge({ chargeId, transactionId }) {
+function getCharge({ chargeId, transactionId, orderId }) {
   if (chargeId && charges.has(chargeId)) return charges.get(chargeId);
   if (transactionId && chargesByTransaction.has(transactionId)) {
     return charges.get(chargesByTransaction.get(transactionId));
   }
+  if (orderId && chargesByOrderId.has(orderId)) {
+    return charges.get(chargesByOrderId.get(orderId));
+  }
   return null;
+}
+
+/**
+ * All configured Wallid webhook secrets (every location, both modes).
+ * Used to verify inbound Wallid webhook signatures — the webhook URL is
+ * merchant-global, so we accept a signature matching any known secret.
+ */
+function listWebhookSecrets() {
+  const secrets = new Set();
+  for (const creds of processorCredentials.values()) {
+    for (const mode of ['test', 'live']) {
+      if (creds[mode] && creds[mode].webhookSecret) secrets.add(creds[mode].webhookSecret);
+    }
+  }
+  return [...secrets];
 }
 
 function recordSubscription(record) {
@@ -132,6 +154,7 @@ module.exports = {
   resolveIntegrationKey,
   recordCharge,
   getCharge,
+  listWebhookSecrets,
   recordSubscription,
   getSubscription,
 };

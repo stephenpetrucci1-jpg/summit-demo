@@ -49,13 +49,19 @@ const config = {
     // 'test' | 'live' — which mode new locations default to before the
     // custom page toggle is used.
     defaultMode: process.env.PROCESSOR_DEFAULT_MODE || 'test',
-    apiBaseTest: process.env.PROCESSOR_API_BASE_TEST || 'https://sandbox.api.wallidpay.example',
-    apiBaseLive: process.env.PROCESSOR_API_BASE_LIVE || 'https://api.wallidpay.example',
+    // Wallid publishes a single base URL (v0.2 has no separate sandbox host);
+    // test vs live is a matter of which key pair you use. Both are still
+    // overridable in case Wallid provides a sandbox host later.
+    apiBaseTest:
+      process.env.PROCESSOR_API_BASE_TEST || 'https://payment-api.wallid.co/api/payment-gw/v1',
+    apiBaseLive:
+      process.env.PROCESSOR_API_BASE_LIVE || 'https://payment-api.wallid.co/api/payment-gw/v1',
     // Optional env-level fallback credentials. Normally credentials are
     // entered per-location on the custom page; these apply when a location
     // has none saved.
-    fallbackApiKey: process.env.PROCESSOR_API_KEY || '',
-    fallbackMerchantId: process.env.PROCESSOR_MERCHANT_ID || '',
+    fallbackKeyId: process.env.WALLID_KEY_ID || '',
+    fallbackKeySecret: process.env.WALLID_KEY_SECRET || '',
+    fallbackWebhookSecret: process.env.WALLID_WEBHOOK_SECRET || '',
   },
 };
 

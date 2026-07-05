@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wallid Pay settings</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         color: #1f2937; padding: 24px; background: transparent; }
+  .panel { max-width: 520px; }
+  h1 { font-size: 20px; margin-bottom: 6px; }
+  p.sub { color: #6b7280; font-size: 14px; margin-bottom: 20px; }
+  label { display: block; font-size: 13px; margin: 12px 0 4px; color: #4b5563; }
+  input[type=text], input[type=password] { width: 100%; padding: 10px 12px; font-size: 15px;
+    border: 1px solid #d1d5db; border-radius: 8px; outline: none; }
+  input:focus { border-color: #2563eb; }
+  .toggle { display: flex; gap: 8px; margin: 14px 0; }
+  .toggle button { flex: 1; padding: 10px; border: 1px solid #d1d5db; background: #fff;
+    border-radius: 8px; cursor: pointer; font-size: 14px; }
+  .toggle button.active { border-color: #2563eb; background: #eff6ff; color: #1d4ed8; font-weight: 600; }
+  .save { width: 100%; margin-top: 18px; padding: 12px; font-size: 15px; font-weight: 600;
+          color: #fff; background: #2563eb; border: 0; border-radius: 8px; cursor: pointer; }
+  .save:disabled { background: #93c5fd; }
+  .msg { display: none; margin-top: 14px; padding: 10px 12px; border-radius: 8px; font-size: 13px; }
+  .msg.ok { background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+  .msg.err { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+  .loc { margin-top: 20px; font-size: 12px; color: #9ca3af; }
+  #locRow { display: none; }
+</style>
+</head>
+<body>
+<div class="panel">
+  <h1>Wallid Pay settings</h1>
+  <p class="sub">Enter your Wallid Pay credentials. Test-mode credentials are kept separate from
+     live-mode credentials — switch the toggle to configure each.</p>
+
+  <div class="toggle">
+    <button type="button" id="testBtn" class="active">Test mode</button>
+    <button type="button" id="liveBtn">Live mode</button>
+  </div>
+
+  <form id="credForm">
+    <label for="apiKey">Wallid Pay API key</label>
+    <input type="password" id="apiKey" required placeholder="wp_sk_...">
+
+    <label for="merchantId">Merchant ID</label>
+    <input type="text" id="merchantId" placeholder="mer_...">
+
+    <div id="locRow">
+      <label for="locationId">HighLevel Location ID (auto-detect failed — paste it manually)</label>
+      <input type="text" id="locationId" placeholder="e.g. Ktkq45jCf1R15Z1D6Q3t">
+    </div>
+
+    <button type="submit" class="save" id="saveBtn">Save &amp; connect</button>
+  </form>
+
+  <div class="msg" id="msg"></div>
+  <div class="loc" id="locInfo">Detecting location…</div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var mode = 'test';
+  var locationId = null;
+
+  var qs = new URLSearchParams(window.location.search);
+  if (qs.get('locationId')) setLocation(qs.get('locationId'), 'from URL');
+
+  function setLocation(id, how) {
+    locationId = id;
+    document.getElementById('locInfo').textContent = 'Location: ' + id + ' (' + how + ')';
+    document.getElementById('locRow').style.display = 'none';
+    loadExisting();
+  }
+
+  /* --- Resolve the location via HighLevel's custom-page SSO handshake --- */
+  window.addEventListener('message', function (event) {
+    var data = event.data || {};
+    if (data.message === 'REQUEST_USER_DATA_RESPONSE' && data.payload) {
+      fetch('/api/sso/decrypt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ payload: data.payload })
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (result) {
+          if (result.success && result.locationId) setLocation(result.locationId, 'via SSO');
+          else showManualLocation();
+        })
+        .catch(showManualLocation);
+    }
+  });
+  window.parent.postMessage({ message: 'REQUEST_USER_DATA' }, '*');
+  setTimeout(function () { if (!locationId) showManualLocation(); }, 3000);
+
+  function showManualLocation() {
+    if (locationId) return;
+    document.getElementById('locRow').style.display = 'block';
+    document.getElementById('locInfo').textContent =
+      'Could not auto-detect the location (SSO not configured?). Enter it manually above.';
+  }
+
+  function loadExisting() {
+    fetch('/api/credentials/' + encodeURIComponent(locationId))
+      .then(function (r) { return r.json(); })
+      .then(function (c) {
+        if (!c.configured) return;
+        setMode(c.mode || 'test');
+        var m = c[mode];
+        if (m) {
+          document.getElementById('apiKey').placeholder = '•••• saved (ends ' + m.apiKeyLast4 + ')';
+          document.getElementById('merchantId').value = m.merchantId || '';
+        }
+      })
+      .catch(function () {});
+  }
+
+  function setMode(next) {
+    mode = next;
+    document.getElementById('testBtn').classList.toggle('active', mode === 'test');
+    document.getElementById('liveBtn').classList.toggle('active', mode === 'live');
+  }
+  document.getElementById('testBtn').addEventListener('click', function () { setMode('test'); });
+  document.getElementById('liveBtn').addEventListener('click', function () { setMode('live'); });
+
+  document.getElementById('credForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var msg = document.getElementById('msg');
+    msg.style.display = 'none';
+
+    var loc = locationId || document.getElementById('locationId').value.trim();
+    if (!loc) { return show('err', 'Location ID is required.'); }
+
+    var btn = document.getElementById('saveBtn');
+    btn.disabled = true;
+
+    fetch('/api/credentials', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        locationId: loc,
+        mode: mode,
+        apiKey: document.getElementById('apiKey').value.trim(),
+        merchantId: document.getElementById('merchantId').value.trim()
+      })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (result) {
+        btn.disabled = false;
+        if (result.success) {
+          show('ok', 'Saved. ' + (result.merchant ? 'Verified with processor: ' + result.merchant + '. ' : '') +
+                     'Provider connected to HighLevel in ' + mode + ' mode.');
+        } else {
+          show('err', result.error || result.highlevel || 'Save failed.');
+        }
+      })
+      .catch(function (err) {
+        btn.disabled = false;
+        show('err', 'Network error: ' + err.message);
+      });
+
+    function show(kind, text) {
+      msg.className = 'msg ' + kind;
+      msg.textContent = text;
+      msg.style.display = 'block';
+    }
+  });
+})();
+</script>
+</body>
+</html>

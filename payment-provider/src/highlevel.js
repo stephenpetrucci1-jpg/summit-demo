@@ -33,7 +33,16 @@ async function tokenRequest(env, params) {
   return body;
 }
 
-/** Exchange the ?code from /oauth/callback and persist the installation. */
+/**
+ * Exchange the ?code from /oauth/callback and persist the installation.
+ *
+ * HighLevel may hand us EITHER a location-level token (has locationId) or an
+ * agency/company-level token (has companyId, no locationId) — which one
+ * depends on how the user clicked Install, and that's easy to get "wrong".
+ * We accept both: a company install is stored so we can later mint a
+ * location token from it (the user supplies the locationId on the settings
+ * page). Returns { level: 'location'|'company', locationId?, companyId? }.
+ */
 export async function exchangeCode(env, code) {
   const config = getConfig(env);
   const body = await tokenRequest(env, {
@@ -42,43 +51,131 @@ export async function exchangeCode(env, code) {
     user_type: 'Location',
     redirect_uri: config.highlevel.redirectUri,
   });
-  const installation = {
+  const base = {
     accessToken: body.access_token,
     refreshToken: body.refresh_token,
     // refresh 60s early to avoid using a token that dies mid-request
     expiresAt: Date.now() + (body.expires_in - 60) * 1000,
     companyId: body.companyId,
     userType: body.userType,
-    locationId: body.locationId,
   };
-  if (!installation.locationId) {
-    throw new Error('Token response had no locationId — is the app configured for Location-level install?');
+
+  if (body.locationId) {
+    await store.saveInstallation(env.DB, body.locationId, { ...base, locationId: body.locationId });
+    return { level: 'location', locationId: body.locationId, companyId: body.companyId };
   }
-  await store.saveInstallation(env.DB, installation.locationId, installation);
+
+  if (body.companyId) {
+    // Agency-level install — no location yet. Keep the company token; the
+    // settings page will trigger the location-token exchange.
+    await store.saveCompanyInstallation(env.DB, body.companyId, base);
+    return { level: 'company', companyId: body.companyId };
+  }
+
+  throw new Error('Token response had neither locationId nor companyId — unexpected HighLevel response.');
+}
+
+/**
+ * Mint (and store) a location-level access token from the stored company
+ * token via POST /oauth/locationToken. Used when the app was installed at
+ * agency level: HighLevel hands out a company token, and this derives the
+ * per-location token the payments API needs. Throws if no company install
+ * exists.
+ */
+export async function mintLocationToken(env, locationId) {
+  const config = getConfig(env);
+  const company = await store.getAnyCompanyInstallation(env.DB);
+  if (!company) {
+    throw new Error(`No agency install found — reinstall the app, or install it on location ${locationId}.`);
+  }
+
+  // Refresh the company token first if it's expired.
+  let companyToken = company.accessToken;
+  if (Date.now() >= company.expiresAt) {
+    const refreshed = await tokenRequest(env, {
+      grant_type: 'refresh_token',
+      refresh_token: company.refreshToken,
+      user_type: 'Company',
+    });
+    companyToken = refreshed.access_token;
+    await store.saveCompanyInstallation(env.DB, company.companyId, {
+      accessToken: refreshed.access_token,
+      refreshToken: refreshed.refresh_token || company.refreshToken,
+      expiresAt: Date.now() + (refreshed.expires_in - 60) * 1000,
+    });
+  }
+
+  const res = await fetch(`${config.highlevel.apiBase}/oauth/locationToken`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${companyToken}`,
+      Version: config.highlevel.apiVersion,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+    },
+    body: new URLSearchParams({ companyId: company.companyId, locationId }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || !body.access_token) {
+    throw new Error(`HighLevel locationToken ${res.status}: ${JSON.stringify(body)}`);
+  }
+  const installation = {
+    accessToken: body.access_token,
+    refreshToken: body.refresh_token,
+    expiresAt: Date.now() + (body.expires_in - 60) * 1000,
+    companyId: company.companyId,
+    userType: 'Location',
+    locationId,
+  };
+  await store.saveInstallation(env.DB, locationId, installation);
   return installation;
 }
 
 /** Get a valid access token for a location, refreshing if expired. */
 export async function getAccessToken(env, locationId) {
-  const installation = await store.getInstallation(env.DB, locationId);
+  let installation = await store.getInstallation(env.DB, locationId);
   if (!installation) {
-    throw new Error(`No installation for location ${locationId} — has the app been installed (OAuth) yet?`);
+    // No direct location install — derive one from the agency install if we
+    // have it (covers agency-level installs).
+    installation = await mintLocationToken(env, locationId);
+    return installation.accessToken;
   }
   if (Date.now() < installation.expiresAt) return installation.accessToken;
 
-  const body = await tokenRequest(env, {
-    grant_type: 'refresh_token',
-    refresh_token: installation.refreshToken,
-    user_type: 'Location',
-  });
-  const updated = {
-    ...installation,
-    accessToken: body.access_token,
-    refreshToken: body.refresh_token || installation.refreshToken,
-    expiresAt: Date.now() + (body.expires_in - 60) * 1000,
-  };
-  await store.saveInstallation(env.DB, locationId, updated);
-  return updated.accessToken;
+  // Expired. Try a normal location refresh; if that fails (e.g. this token
+  // was itself minted from a company token), re-mint from the company install.
+  try {
+    const body = await tokenRequest(env, {
+      grant_type: 'refresh_token',
+      refresh_token: installation.refreshToken,
+      user_type: 'Location',
+    });
+    const updated = {
+      ...installation,
+      accessToken: body.access_token,
+      refreshToken: body.refresh_token || installation.refreshToken,
+      expiresAt: Date.now() + (body.expires_in - 60) * 1000,
+    };
+    await store.saveInstallation(env.DB, locationId, updated);
+    return updated.accessToken;
+  } catch (err) {
+    const company = await store.getAnyCompanyInstallation(env.DB);
+    if (company) return (await mintLocationToken(env, locationId)).accessToken;
+    throw err;
+  }
+}
+
+/**
+ * Force a fresh location token when a company install exists. Called on
+ * credential save so a location whose stored token predates a scope change
+ * (or was never location-installed) gets a token carrying the CURRENT scopes.
+ * No-op if there's no company install to mint from.
+ */
+export async function ensureFreshLocationToken(env, locationId) {
+  const company = await store.getAnyCompanyInstallation(env.DB);
+  if (!company) return false;
+  await mintLocationToken(env, locationId);
+  return true;
 }
 
 /* ------------------------------------------------------------------ */

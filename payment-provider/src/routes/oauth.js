@@ -23,14 +23,30 @@ oauth.get('/oauth/callback', async (c) => {
   }
 
   try {
-    const installation = await highlevel.exchangeCode(c.env, code);
-    console.log(`[oauth] installed on location ${installation.locationId}`);
+    const result = await highlevel.exchangeCode(c.env, code);
+
+    // Agency-level install: we have a company token but no location yet.
+    // The user finishes on the settings page (where they enter the location
+    // ID), which mints the location token. This is a fully valid path — not
+    // an error.
+    if (result.level === 'company') {
+      console.log(`[oauth] agency-level install for company ${result.companyId}`);
+      return c.html(`
+        <h2>App installed ✔</h2>
+        <p>Installed at the agency level for company <code>${result.companyId}</code>.</p>
+        <p>Next: open <strong>Wallid Pay Settings</strong> inside your sub-account, enter your
+        Wallid credentials and Location ID, and click <strong>Save &amp; connect</strong> —
+        that finishes connecting this specific location.</p>
+      `);
+    }
+
+    console.log(`[oauth] installed on location ${result.locationId}`);
 
     // Register the provider right away so the integration appears in
     // Payments > Integrations without a separate manual step.
     let registration = 'ok';
     try {
-      await highlevel.registerProvider(c.env, installation.locationId);
+      await highlevel.registerProvider(c.env, result.locationId);
     } catch (err) {
       // Non-fatal: the custom page's "Save" retries registration.
       registration = err.message;
@@ -39,7 +55,7 @@ oauth.get('/oauth/callback', async (c) => {
 
     return c.html(`
       <h2>${registration === 'ok' ? 'App installed ✔' : 'App installed (provider registration pending)'}</h2>
-      <p>Location: <code>${installation.locationId}</code></p>
+      <p>Location: <code>${result.locationId}</code></p>
       ${registration === 'ok'
         ? "<p>Next: open the app's Custom Page inside HighLevel and enter your Wallid credentials.</p>"
         : `<p>Provider registration error (retried automatically when you save credentials): <code>${registration}</code></p>`}

@@ -41,6 +41,31 @@ export async function getInstallation(db, locationId) {
   };
 }
 
+/**
+ * Agency/company-level installs give a company token (no locationId). We store
+ * it in the same table under a `company:<id>` key so we can later mint a
+ * location token from it (see highlevel.mintLocationToken). Reusing the table
+ * avoids a schema migration.
+ */
+export async function saveCompanyInstallation(db, companyId, t) {
+  await saveInstallation(db, `company:${companyId}`, { ...t, companyId, userType: 'Company' });
+}
+
+/** The most recent company install (this is a private, single-agency app). */
+export async function getAnyCompanyInstallation(db) {
+  const row = await db
+    .prepare("SELECT * FROM installations WHERE user_type = 'Company' LIMIT 1")
+    .first();
+  if (!row) return null;
+  return {
+    companyId: row.company_id,
+    accessToken: row.access_token,
+    refreshToken: row.refresh_token,
+    expiresAt: row.expires_at,
+    userType: row.user_type,
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* Wallid credentials (from the custom page)                            */
 /* ------------------------------------------------------------------ */

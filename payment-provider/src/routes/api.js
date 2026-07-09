@@ -169,6 +169,17 @@ api.post('/api/credentials', async (c) => {
     return c.json({ success: false, error: `Wallid rejected credentials: ${check.error}` }, 400);
   }
 
+  // If the app was installed at agency level (or the stored location token
+  // predates a scope change), mint a fresh location token carrying the
+  // current scopes before we call the payments API. No-op for a normal
+  // location install with an up-to-date token.
+  try {
+    const refreshed = await highlevel.ensureFreshLocationToken(env, locationId);
+    if (refreshed) console.log(`[credentials] minted fresh location token for ${locationId} from agency install`);
+  } catch (err) {
+    console.error('[credentials] could not mint location token:', err.message);
+  }
+
   // Make sure the provider is registered and our integration keys are
   // connected on the location (both calls are idempotent).
   let hlStatus = 'connected';

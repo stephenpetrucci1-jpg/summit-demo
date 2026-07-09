@@ -11,6 +11,7 @@ import api from './routes/api.js';
 import wallidWebhook from './routes/wallidWebhook.js';
 import paymentHtml from '../public/payment.html';
 import customPageHtml from '../public/custom-page.html';
+import { logoResponse } from './logo.js';
 
 const app = new Hono();
 
@@ -44,6 +45,10 @@ h1{font-size:22px;margin-bottom:8px}p{color:#6b7280;font-size:15px}</style></hea
 <script>setTimeout(function(){ try { window.close(); } catch (e) {} }, 1500);</script>
 </body></html>`);
 });
+
+// Provider logo — HighLevel requires a public https imageUrl for the payment
+// provider, and the payments iframe uses it for Wallid line items too.
+app.get('/logo.png', () => logoResponse());
 
 app.get('/health', (c) => c.json({ ok: true }));
 

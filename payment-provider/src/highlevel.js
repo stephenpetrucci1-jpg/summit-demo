@@ -210,10 +210,13 @@ async function hlRequest(env, locationId, method, path, body) {
  */
 export async function registerProvider(env, locationId) {
   const config = getConfig(env);
+  // HighLevel requires a non-empty https imageUrl. Fall back to the logo the
+  // worker serves at /logo.png so this never fails on an unset PROVIDER_IMAGE_URL.
+  const imageUrl = config.provider.imageUrl || `${config.baseUrl}/logo.png`;
   return hlRequest(env, locationId, 'POST', '/payments/custom-provider/provider', {
     name: config.provider.name,
     description: config.provider.description,
-    imageUrl: config.provider.imageUrl,
+    imageUrl,
     queryUrl: `${config.baseUrl}/query`,
     paymentsUrl: `${config.baseUrl}/payment`,
   });

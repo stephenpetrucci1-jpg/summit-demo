@@ -51,7 +51,7 @@
     <input type="password" id="webhookSecret" placeholder="Set when you give Wallid your webhook URL">
 
     <div id="locRow">
-      <label for="locationId">HighLevel Location ID (auto-detect failed — paste it manually)</label>
+      <label for="locationId">HighLevel Location ID (auto-detect failed, paste it manually)</label>
       <input type="text" id="locationId" placeholder="e.g. Ktkq45jCf1R15Z1D6Q3t">
     </div>
 
@@ -69,11 +69,21 @@
   var mode = 'test';
   var locationId = null;
 
+  var REMEMBERED = 'wallidpay.locationId';
+
+  function remembered() {
+    try { return window.localStorage.getItem(REMEMBERED) || ''; } catch (e) { return ''; }
+  }
+  function remember(id) {
+    try { window.localStorage.setItem(REMEMBERED, id); } catch (e) {}
+  }
+
   var qs = new URLSearchParams(window.location.search);
   if (qs.get('locationId')) setLocation(qs.get('locationId'), 'from URL');
 
   function setLocation(id, how) {
     locationId = id;
+    remember(id);
     document.getElementById('locInfo').textContent = 'Location: ' + id + ' (' + how + ')';
     document.getElementById('locRow').style.display = 'none';
     loadExisting();
@@ -102,6 +112,23 @@
   function showManualLocation() {
     if (locationId) return;
     document.getElementById('locRow').style.display = 'block';
+
+    // SSO is optional, and when it is not configured this page has no way to
+    // know which location it is running inside. Rather than making someone
+    // hunt for the ID on every visit, reuse the last one saved from this
+    // browser and load its settings so the page is still useful.
+    var prev = remembered();
+    if (prev) {
+      document.getElementById('locationId').value = prev;
+      locationId = prev;
+      loadExisting();
+      locationId = null; // still require an explicit submit of the field
+      document.getElementById('locInfo').textContent =
+        'Could not auto-detect the location. Using the last one you saved (' + prev +
+        '). Change it above if this is a different sub-account.';
+      return;
+    }
+
     document.getElementById('locInfo').textContent =
       'Could not auto-detect the location (SSO not configured?). Enter it manually above.';
   }
@@ -137,6 +164,7 @@
 
     var loc = locationId || document.getElementById('locationId').value.trim();
     if (!loc) { return show('err', 'Location ID is required.'); }
+    remember(loc);
 
     var btn = document.getElementById('saveBtn');
     btn.disabled = true;

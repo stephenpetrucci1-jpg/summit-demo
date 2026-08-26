@@ -159,10 +159,47 @@ export async function getAccessToken(env, locationId) {
     await store.saveInstallation(env.DB, locationId, updated);
     return updated.accessToken;
   } catch (err) {
+    // HighLevel rotates the refresh token on every use and this worker holds
+    // no lock, so a concurrent request may have just consumed ours and stored
+    // a fresh pair. Re-read before treating the install as broken.
+    const current = await store.getInstallation(env.DB, locationId);
+    if (
+      current &&
+      current.refreshToken !== installation.refreshToken &&
+      Date.now() < current.expiresAt
+    ) {
+      console.log(`[oauth] refresh raced for ${locationId}; using the token the winner stored`);
+      return current.accessToken;
+    }
+
     const company = await store.getAnyCompanyInstallation(env.DB);
     if (company) return (await mintLocationToken(env, locationId)).accessToken;
+    console.error(
+      `[oauth] refresh failed for ${locationId} and there is no agency install to re-mint from. ` +
+        'The app must be reinstalled on the location.'
+    );
     throw err;
   }
+}
+
+/**
+ * Re-assert this worker as the location's payment provider: push the current
+ * queryUrl/paymentsUrl (which follow BASE_URL) and re-connect the integration
+ * keys. Idempotent, and the single repair path for a provider that has gone
+ * quiet because BASE_URL moved or D1 lost its rows.
+ */
+export async function reconnectLocation(env, locationId) {
+  await registerProvider(env, locationId);
+  await connectProviderConfig(env, locationId);
+  const keys = await store.getOrCreateIntegrationKeys(env, locationId);
+  return {
+    locationId,
+    queryUrl: `${getConfig(env).baseUrl}/query`,
+    apiKeyLast6: {
+      test: keys.test.apiKey.slice(-6),
+      live: keys.live.apiKey.slice(-6),
+    },
+  };
 }
 
 /**
@@ -228,7 +265,7 @@ export async function registerProvider(env, locationId) {
  * payments iframe — that's how we authenticate traffic back to us.
  */
 export async function connectProviderConfig(env, locationId) {
-  const keys = await store.getOrCreateIntegrationKeys(env.DB, locationId);
+  const keys = await store.getOrCreateIntegrationKeys(env, locationId);
   return hlRequest(env, locationId, 'POST', '/payments/custom-provider/connect', {
     test: { apiKey: keys.test.apiKey, publishableKey: keys.test.publishableKey },
     live: { apiKey: keys.live.apiKey, publishableKey: keys.live.publishableKey },
@@ -245,7 +282,7 @@ export async function connectProviderConfig(env, locationId) {
  */
 export async function sendWebhook(env, locationId, event, payload) {
   const config = getConfig(env);
-  const keys = await store.getOrCreateIntegrationKeys(env.DB, locationId);
+  const keys = await store.getOrCreateIntegrationKeys(env, locationId);
   const mode = payload.mode || 'test';
   const body = {
     event,

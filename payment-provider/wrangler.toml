@@ -24,6 +24,11 @@ type = "Text"
 globs = ["**/*.html"]
 fallthrough = true
 
+# Re-push provider config to HighLevel every 6 hours so a moved BASE_URL or a
+# rebuilt D1 self-repairs instead of silently killing checkout.
+[triggers]
+crons = ["0 */6 * * *"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "payment-provider"
@@ -61,6 +66,12 @@ PROCESSOR_API_BASE_LIVE = "https://payment-api.wallid.co/api/payment-gw/v1"
 #   GHL_CLIENT_ID           HighLevel app client id
 #   GHL_CLIENT_SECRET       HighLevel app client secret
 #   GHL_SSO_KEY             (optional) custom-page SSO shared secret
+#   KEY_DERIVATION_SECRET   REQUIRED. Any long random string. Integration keys
+#                           are derived from it, so a wiped or re-bound D1
+#                           regenerates the SAME keys HighLevel already holds.
+#                           Without it they are random and a D1 rebuild breaks
+#                           checkout with no visible error.
+#   ADMIN_KEY               REQUIRED for /admin/status and /admin/reconnect.
 #   WALLID_KEY_ID           (optional) env-level fallback Wallid key id
 #   WALLID_KEY_SECRET       (optional) env-level fallback Wallid key secret
 #   WALLID_WEBHOOK_SECRET   (optional) fallback Wallid webhook secret

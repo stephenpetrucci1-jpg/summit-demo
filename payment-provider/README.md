@@ -89,6 +89,8 @@ npx wrangler d1 execute payment-provider --remote --file=./schema.sql
 npx wrangler secret put GHL_CLIENT_ID
 npx wrangler secret put GHL_CLIENT_SECRET
 npx wrangler secret put GHL_SSO_KEY                  # optional (custom-page SSO)
+npx wrangler secret put KEY_DERIVATION_SECRET        # REQUIRED, see below
+npx wrangler secret put ADMIN_KEY                    # REQUIRED for /admin/*
 
 # 3. Set BASE_URL + GHL_REDIRECT_URI in wrangler.toml, then deploy
 npx wrangler deploy
@@ -162,6 +164,43 @@ Marketplace app checklist (app.gohighlevel.com → Developer / Marketplace):
    switch test/live mode as needed. Wallid v0.2 has one API host — "test
    mode" means using whatever test keys Wallid gives you.
 
+## When checkout says "No valid payment method found"
+
+HighLevel shows that message whenever the provider fails to answer, and it
+never says why. Work it in this order.
+
+```bash
+# 1. What does the worker think is connected?
+curl -H "x-admin-key: $ADMIN_KEY" https://pay.yourdomain.com/admin/status
+
+# 2. Repair: re-push the current URLs and integration keys to HighLevel
+curl -X POST -H "x-admin-key: $ADMIN_KEY" https://pay.yourdomain.com/admin/reconnect
+
+# 3. Watch a real checkout attempt
+npx wrangler tail
+```
+
+What each symptom means:
+
+| Signal | Cause | Fix |
+| --- | --- | --- |
+| `[query] REJECTED: unknown apiKey` in `wrangler tail` | HighLevel is sending keys this worker no longer has, usually after D1 was rebuilt or re-bound | `POST /admin/reconnect`, then set `KEY_DERIVATION_SECRET` so it cannot recur |
+| Nothing at all in `wrangler tail` during checkout | HighLevel is calling a stale URL, so `BASE_URL` moved after registration | Fix `BASE_URL`, redeploy, `POST /admin/reconnect` |
+| `/admin/status` shows `highlevelInstall: MISSING` | The app is not installed on that location | Reinstall the app, then re-save credentials |
+| `/admin/status` shows `wallidCredentials: rejected` | Wallid keys rotated or the merchant account is closed | New keys from Wallid, re-save on the settings page |
+| `/admin/status` shows `activeMode: live` with no live credentials | Live mode was switched on but only test keys were entered | Enter live keys on the settings page in Live mode |
+| HighLevel 401s in the log | The OAuth refresh token is dead | Reinstall the app on the location |
+
+`KEY_DERIVATION_SECRET` is what stops the first row happening again. The keys
+HighLevel stores at connect time must never change behind its back. With the
+secret set they are derived from it, so a wiped or rebuilt D1 regenerates
+byte-identical keys. Existing rows always win, so setting it on a live install
+rotates nothing.
+
+The cron in `wrangler.toml` re-pushes provider config every 6 hours, so a
+moved `BASE_URL` or a rebuilt database repairs itself within one tick rather
+than sitting there costing sales.
+
 ## Implementation notes
 
 - **Amounts**: HighLevel sends decimal major units (`49.99`); Wallid wants
@@ -184,6 +223,13 @@ Marketplace app checklist (app.gohighlevel.com → Developer / Marketplace):
   polls can't flip an outcome, and HighLevel is notified exactly once per
   transition (`payment.captured` / `payment.failed`). Outbound notifications
   run under `waitUntil` so the Workers runtime doesn't cancel them.
+- **Integration keys** (`store.getOrCreateIntegrationKeys`): derived by
+  HMAC-SHA256 from `KEY_DERIVATION_SECRET` when a row is missing, so they
+  survive losing D1. Random (with a loud warning) if the secret is unset.
+- **Token refresh races**: HighLevel rotates the refresh token on every use
+  and Workers hold no lock, so `getAccessToken` re-reads the installation
+  after a failed refresh in case a concurrent request already stored a fresh
+  pair, before falling back to re-minting from the agency install.
 - **`verify` logging**: every queryUrl payload and the decision taken is
   logged per the debugging requirement — view live with
   `npx wrangler tail`.

@@ -10,6 +10,20 @@ function randHex(bytes) {
   return [...buf].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** HMAC-SHA256 as lowercase hex. Used to derive integration keys. */
+async function hmacHex(secret, message) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 /* ------------------------------------------------------------------ */
 /* Installations (OAuth tokens)                                         */
 /* ------------------------------------------------------------------ */
@@ -129,7 +143,21 @@ export async function listWebhookSecrets(db) {
 /* Integration keys (ours, handed to HighLevel via /connect)            */
 /* ------------------------------------------------------------------ */
 
-export async function getOrCreateIntegrationKeys(db, locationId) {
+/**
+ * The keys we hand HighLevel via /connect.
+ *
+ * These MUST stay stable for the life of an install: HighLevel stores them
+ * and echoes apiKey on every queryUrl call. If they ever change without
+ * HighLevel being told, every call fails auth and the provider silently
+ * stops being offered at checkout ("No valid payment method found").
+ *
+ * So when a row is missing we DERIVE the key from KEY_DERIVATION_SECRET
+ * rather than minting a random one. A wiped, rebuilt or re-bound D1 then
+ * regenerates byte-identical keys and the install keeps working. Existing
+ * rows always win, so setting the secret later never rotates a live key.
+ */
+export async function getOrCreateIntegrationKeys(env, locationId) {
+  const db = env.DB;
   const { results } = await db
     .prepare('SELECT * FROM integration_keys WHERE location_id = ?1')
     .bind(locationId)
@@ -139,19 +167,44 @@ export async function getOrCreateIntegrationKeys(db, locationId) {
   for (const row of results || []) {
     keys[row.mode] = { apiKey: row.api_key, publishableKey: row.publishable_key };
   }
+
+  const seed = env.KEY_DERIVATION_SECRET || '';
   for (const mode of ['test', 'live']) {
-    if (!keys[mode]) {
+    if (keys[mode]) continue;
+
+    if (seed) {
+      keys[mode] = {
+        apiKey: `sk_${mode}_${(await hmacHex(seed, `${locationId}:${mode}:api`)).slice(0, 48)}`,
+        publishableKey: `pk_${mode}_${(await hmacHex(seed, `${locationId}:${mode}:pub`)).slice(0, 48)}`,
+      };
+      console.log(`[store] derived ${mode} integration keys for location ${locationId}`);
+    } else {
+      console.warn(
+        '[store] KEY_DERIVATION_SECRET is not set, so integration keys are RANDOM. ' +
+          'If D1 is wiped or re-bound, HighLevel keeps the old keys and every /query call ' +
+          'returns 401, which shows in HighLevel as no valid payment method. Fix with: ' +
+          'npx wrangler secret put KEY_DERIVATION_SECRET'
+      );
       keys[mode] = { apiKey: `sk_${mode}_${randHex(24)}`, publishableKey: `pk_${mode}_${randHex(24)}` };
-      await db
-        .prepare(
-          `INSERT INTO integration_keys (location_id, mode, api_key, publishable_key)
-           VALUES (?1, ?2, ?3, ?4)`
-        )
-        .bind(locationId, mode, keys[mode].apiKey, keys[mode].publishableKey)
-        .run();
     }
+
+    await db
+      .prepare(
+        `INSERT OR REPLACE INTO integration_keys (location_id, mode, api_key, publishable_key)
+         VALUES (?1, ?2, ?3, ?4)`
+      )
+      .bind(locationId, mode, keys[mode].apiKey, keys[mode].publishableKey)
+      .run();
   }
   return keys;
+}
+
+/** Every location this worker has an install for (company rows excluded). */
+export async function listLocationIds(db) {
+  const { results } = await db.prepare('SELECT location_id, user_type FROM installations').all();
+  return (results || [])
+    .map((r) => r.location_id)
+    .filter((id) => id && !id.startsWith('company:'));
 }
 
 /** Resolve an apiKey (queryUrl) or publishableKey (iframe) -> {locationId, mode}. */

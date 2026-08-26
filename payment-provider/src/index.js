@@ -9,6 +9,9 @@ import oauth from './routes/oauth.js';
 import query from './routes/query.js';
 import api from './routes/api.js';
 import wallidWebhook from './routes/wallidWebhook.js';
+import admin from './routes/admin.js';
+import * as store from './store.js';
+import * as highlevel from './highlevel.js';
 import paymentHtml from '../public/payment.html';
 import customPageHtml from '../public/custom-page.html';
 import { logoResponse } from './logo.js';
@@ -19,6 +22,7 @@ app.route('/', oauth);         // GET  /oauth/callback
 app.route('/', query);         // POST /query           (queryUrl)
 app.route('/', api);           // /api/*                (iframe backends)
 app.route('/', wallidWebhook); // POST /webhooks/wallid (inbound from Wallid)
+app.route('/', admin);         // /admin/*              (status + reconnect)
 
 // Iframe pages (loaded inside HighLevel — must never be frame-blocked, and
 // Workers don't add X-Frame-Options by default, so nothing to strip).
@@ -52,4 +56,35 @@ app.get('/logo.png', () => logoResponse());
 
 app.get('/health', (c) => c.json({ ok: true }));
 
-export default app;
+/**
+ * Scheduled re-registration (cron in wrangler.toml).
+ *
+ * HighLevel stores the queryUrl, paymentsUrl and integration keys we gave it
+ * at install time. If BASE_URL moves or D1 is rebuilt, those go stale and the
+ * provider quietly disappears from checkout with no error anywhere. Pushing
+ * the current values on a schedule means the integration repairs itself
+ * within one cron tick instead of waiting for someone to notice lost sales.
+ *
+ * Both calls are idempotent, so a healthy install is a no-op.
+ */
+async function scheduled(event, env, ctx) {
+  ctx.waitUntil(
+    (async () => {
+      const locationIds = await store.listLocationIds(env.DB);
+      if (!locationIds.length) {
+        console.warn('[cron] no installed locations to re-register');
+        return;
+      }
+      for (const locationId of locationIds) {
+        try {
+          await highlevel.reconnectLocation(env, locationId);
+          console.log(`[cron] re-registered ${locationId}`);
+        } catch (err) {
+          console.error(`[cron] re-registration failed for ${locationId}:`, err.message);
+        }
+      }
+    })()
+  );
+}
+
+export default { fetch: app.fetch, scheduled };

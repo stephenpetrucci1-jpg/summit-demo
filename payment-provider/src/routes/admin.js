@@ -67,6 +67,8 @@ admin.get('/admin/status', async (c) => {
 
     locations.push({
       locationId,
+      // What HighLevel says it has, not what we think we sent it.
+      highlevelProviderConfig: await highlevel.fetchProviderConfig(env, locationId),
       activeMode: mode,
       highlevelInstall: installation
         ? {

@@ -260,6 +260,20 @@ export async function registerProvider(env, locationId) {
 }
 
 /**
+ * Read back what HighLevel actually has stored for this location. Registering
+ * succeeds whatever URLs you send, so this is the only way to see the config
+ * checkout is really using, including whether the marketplace app's own
+ * payment settings are overriding the per-location ones.
+ */
+export async function fetchProviderConfig(env, locationId) {
+  try {
+    return await hlRequest(env, locationId, 'GET', '/payments/custom-provider/provider');
+  } catch (err) {
+    return { error: err.message };
+  }
+}
+
+/**
  * Push our generated test/live apiKey+publishableKey pairs to HighLevel.
  * HighLevel echoes apiKey on queryUrl calls and hands publishableKey to the
  * payments iframe — that's how we authenticate traffic back to us.

@@ -15,8 +15,29 @@ import * as highlevel from './highlevel.js';
 import paymentHtml from '../public/payment.html';
 import customPageHtml from '../public/custom-page.html';
 import { logoResponse } from './logo.js';
+import * as requestLog from './requestLog.js';
 
 const app = new Hono();
+
+/**
+ * Record every inbound request except our own admin reads, so /admin/requests
+ * can answer the question that matters when checkout fails: is HighLevel
+ * calling this worker at all?
+ */
+app.use('*', async (c, next) => {
+  await next();
+  const path = new URL(c.req.url).pathname;
+  if (path.startsWith('/admin') || path === '/health' || path === '/logo.png') return;
+  c.executionCtx.waitUntil(
+    requestLog.record(c.env.DB, {
+      method: c.req.method,
+      path,
+      query: new URL(c.req.url).search.slice(0, 300),
+      status: c.res.status,
+      note: c.req.header('user-agent') ? c.req.header('user-agent').slice(0, 80) : '',
+    })
+  );
+});
 
 app.route('/', oauth);         // GET  /oauth/callback
 app.route('/', query);         // POST /query           (queryUrl)

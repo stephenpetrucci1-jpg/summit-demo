@@ -16,6 +16,7 @@ import { getConfig } from '../config.js';
 import * as store from '../store.js';
 import * as processor from '../processor.js';
 import * as highlevel from '../highlevel.js';
+import * as requestLog from '../requestLog.js';
 
 const admin = new Hono();
 
@@ -123,6 +124,12 @@ admin.post('/admin/reconnect', async (c) => {
   }
 
   return c.json({ success: results.every((r) => r.status === 'reconnected'), results });
+});
+
+/** Recent inbound traffic. An empty list means HighLevel never called us. */
+admin.get('/admin/requests', async (c) => {
+  const entries = await requestLog.recent(c.env.DB, Number(c.req.query('limit') || 60));
+  return c.json({ count: entries.length, entries });
 });
 
 export default admin;

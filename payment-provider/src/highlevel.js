@@ -268,12 +268,13 @@ export async function registerProvider(env, locationId) {
  */
 export async function probeHighLevel(env, locationId) {
   const config = getConfig(env);
+  // altId/altType is how the newer payments endpoints scope a request; the
+  // older ones take locationId. Send both so each probe gets a fair answer.
   const paths = [
-    '/payments/integrations/provider/whitelabel',
     '/payments/custom-provider/connect',
-    '/payments/orders?limit=1',
-    '/payments/transactions?limit=1',
-    `/locations/${locationId}`,
+    '/payments/custom-provider/provider',
+    `/payments/integrations/provider/whitelabel?altId=${encodeURIComponent(locationId)}&altType=location`,
+    `/payments/orders?limit=1&altId=${encodeURIComponent(locationId)}&altType=location`,
   ];
 
   let token;
@@ -295,7 +296,7 @@ export async function probeHighLevel(env, locationId) {
         },
       });
       const text = await res.text();
-      out[path] = { status: res.status, body: text.slice(0, 600) };
+      out[path] = { status: res.status, body: text.slice(0, 6000) };
     } catch (err) {
       out[path] = { error: err.message };
     }

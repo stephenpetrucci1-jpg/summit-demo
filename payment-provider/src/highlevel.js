@@ -260,6 +260,50 @@ export async function registerProvider(env, locationId) {
 }
 
 /**
+ * Ask HighLevel a set of read-only questions about this location's payments
+ * setup. Registration succeeds whatever we send, so when checkout offers no
+ * provider the only way to tell whether HighLevel still has our integration,
+ * still honours our token, and still has the app installed is to ask it.
+ * Every probe is a GET and failures are captured rather than thrown.
+ */
+export async function probeHighLevel(env, locationId) {
+  const config = getConfig(env);
+  const paths = [
+    '/payments/integrations/provider/whitelabel',
+    '/payments/custom-provider/connect',
+    '/payments/orders?limit=1',
+    '/payments/transactions?limit=1',
+    `/locations/${locationId}`,
+  ];
+
+  let token;
+  try {
+    token = await getAccessToken(env, locationId);
+  } catch (err) {
+    return { tokenError: err.message };
+  }
+
+  const out = {};
+  for (const path of paths) {
+    const url = `${config.highlevel.apiBase}${path}${path.includes('?') ? '&' : '?'}locationId=${encodeURIComponent(locationId)}`;
+    try {
+      const res = await fetch(url, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Version: config.highlevel.apiVersion,
+          Accept: 'application/json',
+        },
+      });
+      const text = await res.text();
+      out[path] = { status: res.status, body: text.slice(0, 600) };
+    } catch (err) {
+      out[path] = { error: err.message };
+    }
+  }
+  return out;
+}
+
+/**
  * Read back what HighLevel actually has stored for this location. Registering
  * succeeds whatever URLs you send, so this is the only way to see the config
  * checkout is really using, including whether the marketplace app's own

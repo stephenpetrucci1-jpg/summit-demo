@@ -126,6 +126,13 @@ admin.post('/admin/reconnect', async (c) => {
   return c.json({ success: results.every((r) => r.status === 'reconnected'), results });
 });
 
+/** Ask HighLevel directly what it has for this location. Read-only. */
+admin.get('/admin/ghl-probe', async (c) => {
+  const locationId = c.req.query('locationId') || (await store.listLocationIds(c.env.DB))[0];
+  if (!locationId) return c.json({ error: 'no installed location' }, 404);
+  return c.json({ locationId, probes: await highlevel.probeHighLevel(c.env, locationId) });
+});
+
 /** Recent inbound traffic. An empty list means HighLevel never called us. */
 admin.get('/admin/requests', async (c) => {
   const entries = await requestLog.recent(c.env.DB, Number(c.req.query('limit') || 60));

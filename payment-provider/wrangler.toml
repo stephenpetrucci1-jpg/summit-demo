@@ -27,13 +27,13 @@ fallthrough = true
 [[d1_databases]]
 binding = "DB"
 database_name = "payment-provider"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "4c460039-a70a-4f48-8612-bae5fb1dbb72"
 
 [vars]
 # Public base URL of the worker. Use your workers.dev URL to start
 # (https://hl-wallid-payment-provider.<account>.workers.dev) or a custom
 # domain once you attach one. No trailing slash.
-BASE_URL = "https://pay.yourdomain.com"
+BASE_URL = "https://hl-wallid-payment-provider.stephenpetrucci1.workers.dev"
 
 # How the provider appears in HighLevel (Payments > Integrations)
 PROVIDER_NAME = "Wallid Pay"
@@ -41,7 +41,7 @@ PROVIDER_DESCRIPTION = "Accept card payments via Wallid Pay hosted checkout."
 PROVIDER_IMAGE_URL = ""
 
 # Must exactly match the redirect URL configured on the marketplace app
-GHL_REDIRECT_URI = "https://pay.yourdomain.com/oauth/callback"
+GHL_REDIRECT_URI = "https://hl-wallid-payment-provider.stephenpetrucci1.workers.dev/oauth/callback"
 # Your marketplace app ID (used in some webhook payloads). Optional.
 GHL_MARKETPLACE_APP_ID = ""
 
@@ -53,7 +53,7 @@ GHL_WEBHOOK_URL = "https://backend.leadconnectorhq.com/payments/custom-provider/
 
 # Wallid Payment Gateway API v0.2 — one base URL; override if Wallid gives
 # you a separate sandbox host.
-PROCESSOR_DEFAULT_MODE = "test"
+PROCESSOR_DEFAULT_MODE = "live"
 PROCESSOR_API_BASE_TEST = "https://payment-api.wallid.co/api/payment-gw/v1"
 PROCESSOR_API_BASE_LIVE = "https://payment-api.wallid.co/api/payment-gw/v1"
 

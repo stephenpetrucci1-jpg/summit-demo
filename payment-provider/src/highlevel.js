@@ -260,6 +260,46 @@ export async function registerProvider(env, locationId) {
 }
 
 /**
+ * Delete this app's payment provider record on a location.
+ *
+ * registerProvider's comment claimed HighLevel keeps one provider config per
+ * app+location. It does not: every POST comes back with a new `_id`, so the
+ * old cron left hundreds of records behind and checkout stopped being able to
+ * resolve one. Deleting first is the only way back to exactly one.
+ *
+ * A 404 here means there was nothing to delete, which is a success for our
+ * purposes, so it is swallowed rather than thrown.
+ */
+export async function deleteProvider(env, locationId) {
+  try {
+    await hlRequest(env, locationId, 'DELETE', '/payments/custom-provider/provider');
+    return { deleted: true };
+  } catch (err) {
+    if (/ 404:/.test(err.message)) return { deleted: false, reason: 'nothing to delete' };
+    throw err;
+  }
+}
+
+/**
+ * Clear every provider record for a location, then create exactly one and
+ * connect it. This is the repair for a location whose provider list has been
+ * filled with duplicates.
+ */
+export async function resetProvider(env, locationId) {
+  const removed = await deleteProvider(env, locationId);
+  const created = await registerProvider(env, locationId);
+  await connectProviderConfig(env, locationId);
+  const keys = await store.getOrCreateIntegrationKeys(env, locationId);
+  return {
+    locationId,
+    removed,
+    providerId: created && (created._id || created.id) ? created._id || created.id : null,
+    queryUrl: `${getConfig(env).baseUrl}/query`,
+    apiKeyLast6: { test: keys.test.apiKey.slice(-6), live: keys.live.apiKey.slice(-6) },
+  };
+}
+
+/**
  * Ask HighLevel a set of read-only questions about this location's payments
  * setup. Registration succeeds whatever we send, so when checkout offers no
  * provider the only way to tell whether HighLevel still has our integration,

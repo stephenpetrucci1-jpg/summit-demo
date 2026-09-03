@@ -5,7 +5,8 @@
  * say why. The causes are all repairable, but only if you can see them.
  *
  *   GET  /admin/status     what this worker thinks is connected, per location
- *   POST /admin/reconnect  re-register + re-connect a location (or all)
+ *   POST /admin/reconnect       re-register + re-connect a location (or all)
+ *   POST /admin/reset-provider  delete the provider records first, then create one
  *
  * Both require the ADMIN_KEY secret in an `x-admin-key` header, so they can
  * be curled from a laptop without opening anything to the internet.
@@ -124,6 +125,37 @@ admin.post('/admin/reconnect', async (c) => {
   }
 
   return c.json({ success: results.every((r) => r.status === 'reconnected'), results });
+});
+
+/**
+ * Harder repair: delete the location's provider records first, then create
+ * exactly one and connect it.
+ *
+ * Use this rather than /admin/reconnect when checkout reports no valid payment
+ * method while everything here looks healthy. Re-registering on top of a pile
+ * of duplicate records does not clear them; this does.
+ */
+admin.post('/admin/reset-provider', async (c) => {
+  const env = c.env;
+  const body = await c.req.json().catch(() => ({}));
+  const locationIds = body.locationId ? [body.locationId] : await store.listLocationIds(env.DB);
+
+  if (!locationIds.length) {
+    return c.json({ success: false, error: 'No installed locations found. Reinstall the app.' }, 404);
+  }
+
+  const results = [];
+  for (const locationId of locationIds) {
+    try {
+      results.push({ ...(await highlevel.resetProvider(env, locationId)), status: 'reset' });
+      console.log(`[admin] provider reset for ${locationId}`);
+    } catch (err) {
+      results.push({ locationId, status: 'failed', error: err.message });
+      console.error(`[admin] provider reset failed for ${locationId}:`, err.message);
+    }
+  }
+
+  return c.json({ success: results.every((r) => r.status === 'reset'), results });
 });
 
 /** Ask HighLevel directly what it has for this location. Read-only. */
